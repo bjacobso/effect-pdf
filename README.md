@@ -3,11 +3,11 @@
 Effect-native PDF parsing, creation, manipulation, AcroForm, and streaming engine for TypeScript.
 
 - **Pure, browser-safe core (`effect-pdf`):** Zero Node.js built-ins or native bindings in any browser entrypoint. Works in browsers, Workers, Deno, Bun, and Node.js 22+.
-- **Typed error channels (`effect-pdf/Diagnostic`):** Every failure mode (`PdfParseError`, `PdfEncryptedError`, `PdfCompressionError`, `PdfFontError`, `PdfImageError`, `PdfFormError`, `PdfLimitError`) is a `Data.TaggedError`, composable with `Effect.catchTag`.
-- **Immutable & pipeable APIs:** `Function.dual` combinators across documents, pages, graphics, fonts, images, AcroForms, schemas, and streams.
+- **Typed error channels (`effect-pdf/Diagnostic`):** Every failure mode (`PdfParseError`, `PdfEncryptedError`, `PdfSignatureError`, `PdfCompressionError`, `PdfFontError`, `PdfImageError`, `PdfFormError`, `PdfLimitError`) is a `Data.TaggedError`, composable with `Effect.catchTag`.
+- **Immutable & pipeable APIs:** `Function.dual` combinators across documents, pages, graphics, fonts, images, AcroForms, schemas, security, signatures, XFA, and streams.
 - **Bounded by default (`effect-pdf/Limits`):** Configurable `PdfLimitsService` enforces byte, object, nesting depth, page count, decompressed size, and inflation ratio limits.
 
-See [SPEC.md](./SPEC.md) for the architecture specification and [PLAN.md](./PLAN.md) for the M0–M6 roadmap.
+See [SPEC.md](./SPEC.md) for the architecture specification and [PLAN.md](./PLAN.md) for the M0–M7 roadmap.
 
 ## Installation
 
@@ -122,6 +122,117 @@ const program = Effect.gen(function* () {
 });
 ```
 
+## Encryption & Decryption
+
+Encrypt and decrypt PDFs with RC4-40, RC4-128, AES-128, or AES-256 (R5/R6). By default `effect-pdf` uses the browser-safe WebCrypto implementation (`Crypto.PdfCrypto`); in Node.js you can optionally provide `NodeCryptoLive` from `effect-pdf/node`:
+
+```ts
+import { Effect } from "effect";
+import { Document } from "effect-pdf";
+import { NodeCryptoLive } from "effect-pdf/node";
+
+const program = Effect.gen(function* () {
+  const doc = yield* Document.create({ pages: [Document.LETTER_PAGE] });
+
+  // Encrypt on save (defaults to AES-256)
+  const encryptedBytes = yield* Document.save(doc, {
+    encryption: {
+      userPassword: "secret",
+      ownerPassword: "admin",
+      algorithm: "AES-256",
+      permissions: { print: true, copy: false, modify: false },
+    },
+  });
+
+  // Decrypt on load with the user or owner password
+  const decrypted = yield* Document.load(encryptedBytes, { password: "secret" });
+
+  // Or inspect encrypted metadata / structure without decrypting
+  const raw = yield* Document.load(encryptedBytes, { ignoreEncryption: true });
+
+  return { decrypted, raw };
+}).pipe(Effect.provide(NodeCryptoLive)); // optional; omit to use default WebCrypto
+```
+
+Owner-only encrypted PDFs (empty user password) are transparently decrypted on `Document.load(bytes)` without passing a password.
+
+## Digital Signatures
+
+Create signature fields, strip Adobe Reader usage-rights extensions (`Document.removeUsageRights`), sign PDFs incrementally with PAdES / PKCS#7 / CMS detached signatures (`adbe.pkcs7.detached` or `ETSI.CAdES.detached`), and verify embedded signatures:
+
+```ts
+import { Effect } from "effect";
+import { Document, Form, Signature } from "effect-pdf";
+import { makeNodePemSigner } from "effect-pdf/node";
+
+const program = Effect.gen(function* () {
+  const doc0 = yield* Document.create({ pages: [Document.LETTER_PAGE] });
+  const doc1 = yield* Form.createSignatureField(doc0, {
+    name: "Signature1",
+    pageIndex: 0,
+    x: 72,
+    y: 120,
+    width: 220,
+    height: 50,
+  });
+
+  // Strip Adobe Reader usage-rights (/Perms /UR3) before modifying/signing if needed
+  const clean = Document.removeUsageRights(doc1);
+  const unsignedBytes = yield* Document.save(clean);
+
+  // Use makeNodePemSigner in Node.js, or Signature.makeWebCryptoSigner in browsers/Workers
+  const signer = makeNodePemSigner({
+    privateKeyPem,
+    certificateDer,
+    digestAlgorithm: "SHA-256",
+  });
+
+  // Pass signer directly or provide Signature.PdfSigner.layer(signer)
+  const signedBytes = yield* Signature.signPdf(unsignedBytes, {
+    signer,
+    fieldName: "Signature1",
+    reason: "Approved",
+    location: "San Francisco, CA",
+    contactInfo: "security@example.com",
+  });
+
+  // Verify byte-range integrity and cryptographic signature validity
+  const results = yield* Signature.verifySignatures(signedBytes);
+  return { signedBytes, results };
+});
+```
+
+For browsers, Workers, or custom KMS/HSM backends, construct a signer with `Signature.makeWebCryptoSigner({ privateKey, certificateDer })` or implement `Signature.PdfSignerService` and provide it via `Signature.PdfSigner.layer(service)`.
+
+## XFA Forms
+
+Detect XFA payloads, strip XFA while preserving AcroForm fields, and read or update `<xfa:data>` XML values:
+
+```ts
+import { Effect } from "effect";
+import { Document, Xfa } from "effect-pdf";
+
+const program = (pdfBytes: Uint8Array) =>
+  Effect.gen(function* () {
+    const doc = yield* Document.load(pdfBytes);
+
+    if (Xfa.hasXfa(doc)) {
+      const xfaOnly = Xfa.isXfaOnly(doc);
+      const data = yield* Xfa.readXfaData(doc);
+      const updated = yield* Xfa.fillXfaData(doc, {
+        firstName: "Ada",
+        lastName: "Lovelace",
+      });
+
+      // Or remove /XFA so standard AcroForm viewers render the AcroForm layer
+      const stripped = Xfa.stripXfa(updated);
+      return { xfaOnly, data, bytes: yield* Document.save(stripped) };
+    }
+
+    return { xfaOnly: false, data: {}, bytes: pdfBytes };
+  });
+```
+
 ## Pull-Driven Streaming
 
 Serialize PDFs incrementally as an `Effect.Stream<Uint8Array, ...>` or convert directly to/from Web `ReadableStream`:
@@ -202,14 +313,19 @@ const program = Effect.gen(function* () {
 | `effect-pdf/Form` | Universal | AcroForm reading, creation, filling, appearance streams, and flattening |
 | `effect-pdf/Schema` | Universal | `Effect.Schema` AcroForm decoding, validated filling, and field schemas |
 | `effect-pdf/StreamAdapter` | Universal | Pull-driven `saveStream`, Web `ReadableStream` adapters, `collectBytes` |
+| `effect-pdf/Crypto` | Universal | Pluggable `PdfCrypto` service with browser-safe WebCrypto + pure-TS MD5/RC4/AES-ECB |
+| `effect-pdf/Security` | Universal | PDF encryption/decryption (RC4-40, RC4-128, AES-128, AES-256 R5/R6) and permissions |
+| `effect-pdf/Asn1` | Universal | Pure-TS ASN.1 DER encoder/decoder and OID/X.509 helpers |
+| `effect-pdf/Signature` | Universal | PAdES / PKCS#7 / CMS `signPdf`, `verifySignatures`, `PdfSigner`, `makeWebCryptoSigner` |
+| `effect-pdf/Xfa` | Universal | XFA detection (`hasXfa`, `isXfaOnly`), `stripXfa`, packet access, and `<xfa:data>` read/fill |
 | `effect-pdf/Limits` | Universal | `PdfLimitsService`, `withLimits`, and resource bound guards |
-| `effect-pdf/Diagnostic` | Universal | `Data.TaggedError` error hierarchy (`PdfParseError`, `PdfEncryptedError`, etc.) |
+| `effect-pdf/Diagnostic` | Universal | `Data.TaggedError` error hierarchy (`PdfParseError`, `PdfEncryptedError`, `PdfSignatureError`, etc.) |
 | `effect-pdf/Object` | Universal | Immutable PDF 1.7 primitive object model, constructors, and guards |
 | `effect-pdf/Codec` | Universal | `FlateDecode`/`FlateEncode`, ASCIIHex, ASCII85, Predictor filters |
 | `effect-pdf/Lexer` | Universal | Byte-level PDF 1.7 tokenizer |
 | `effect-pdf/Parser` | Universal | Recursive-descent PDF 1.7 object, xref table, and xref stream parser |
 | `effect-pdf/Writer` | Universal | Indirect object, xref table, object stream (`ObjStm`), and incremental writer |
-| `effect-pdf/node` | Node.js | `readPdfFile`, `writePdfFile`, `toNodeReadable`, `fromNodeReadable`, `saveToNodeReadable` |
+| `effect-pdf/node` | Node.js | File/stream helpers, `NodeCryptoLive`, and `makeNodePemSigner` |
 
 ## Development
 
@@ -218,7 +334,7 @@ Requires Node.js `>= 22.12.0` and `pnpm@10.20.0`.
 ```bash
 pnpm install
 pnpm typecheck        # TypeScript strict typecheck
-pnpm test             # Build + Vitest suite (including pdf-lib oracle & esbuild browser checks)
+pnpm test             # Build + Vitest suite (including pdf-lib oracle & rolldown browser checks)
 pnpm lint             # oxlint (--deny-warnings)
 pnpm format:check     # oxfmt check
 pnpm format           # Auto-format with oxfmt

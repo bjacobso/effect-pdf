@@ -37,3 +37,11 @@
   - `Effect.Stream` byte serialization and Web `ReadableStream` adapters.
   - Encryption dictionary inspection (`PdfEncryptedError` with handler metadata).
   - Benchmarks, conformance matrix, and API stabilization.
+
+- [x] **M7 — Security, Digital Signatures, XFA & `onboarded` Parity (`0.2.0`)**
+  - Pluggable `PdfCrypto` service (`effect-pdf/Crypto`) with browser-safe WebCrypto + pure-TS MD5/RC4/AES-ECB and `NodeCryptoLive` (`effect-pdf/node`).
+  - Full PDF encryption and decryption (`effect-pdf/Security`) for RC4-40, RC4-128, AES-128, and AES-256 (R5/R6), `ignoreEncryption` loading, and transparent owner-only decryption.
+  - Pure-TS ASN.1 DER (`effect-pdf/Asn1`) and PAdES / PKCS#7 / CMS digital signatures (`effect-pdf/Signature`): `signPdf`, `verifySignatures`, `PdfSigner`, `makeWebCryptoSigner`, `makeNodePemSigner`, `Form.createSignatureField`, and `Document.removeUsageRights`.
+  - XFA forms support (`effect-pdf/Xfa`): `hasXfa`, `isXfaOnly`, `stripXfa`, packet read/write, and `<xfa:data>` XML read/fill.
+  - `onboarded` AcroForm parity: full widget metadata, multi-widget fields, read-only/removal/appearance/rename/convert-to-signature mutations, and automatic appearance wiring in `Schema.fillForm`.
+  - Tooling upgrades: browser bundle tests migrated from `esbuild` to `rolldown`, CI benchmark gate (`pnpm benchmark:check`), and end-to-end security/conformance test suites.
