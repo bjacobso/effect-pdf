@@ -10,12 +10,12 @@
   - `effect-pdf/node` file helpers (`readPdfFile`, `writePdfFile`).
   - Browser `esbuild` bundle test (zero Node built-ins) and `pdf-lib` oracle verification.
 
-- [ ] **M1 — Serializer, XRef & Stream Filters**
+- [x] **M1 — Serializer, XRef & Stream Filters**
   - Full indirect object serializer (strings, hex strings, names with `#XX` escaping, dicts, arrays, streams, xref tables, trailer).
   - `FlateDecode` / `FlateEncode` using Web `CompressionStream` / `DecompressionStream` (browser + Node 22+ compatible, zero native deps) plus ASCIIHex / ASCII85 filters.
   - Incremental update writer and object stream (`ObjStm`) support.
 
-- [ ] **M2 — Binary Lexer, Parser & Document Loader**
+- [x] **M2 — Binary Lexer, Parser & Document Loader**
   - Byte-level PDF 1.7 lexer and recursive-descent parser with `PdfLimits` enforcement.
   - Classic xref table and xref stream (`XRefStm`) resolution, linearized PDFs, and incremental updates.
   - `Document.load(bytes)` + differential conformance suite against `pdf-lib`.

@@ -1,5 +1,33 @@
 import { Effect, Function as Fn, Pipeable } from "effect";
-import { PdfLimitError } from "./Diagnostic.js";
+import * as Codec from "./Codec.js";
+import {
+  PdfCompressionError,
+  PdfEncryptedError,
+  PdfLimitError,
+  PdfParseError,
+} from "./Diagnostic.js";
+import * as Limits from "./Limits.js";
+import {
+  isPdfArray,
+  isPdfDict,
+  isPdfHexString,
+  isPdfName,
+  isPdfNumber,
+  isPdfRef,
+  isPdfStream,
+  isPdfString,
+  pdfArray,
+  pdfDict,
+  pdfName,
+  pdfNumber,
+  pdfRef,
+  pdfString,
+  type PdfDict,
+  type PdfObject,
+  type PdfRef,
+} from "./Object.js";
+import * as Parser from "./Parser.js";
+import * as Writer from "./Writer.js";
 
 export const TypeId: unique symbol = Symbol.for("effect-pdf/Document");
 export type TypeId = typeof TypeId;
@@ -18,19 +46,48 @@ export interface PdfMetadata {
 }
 
 export interface CreateDocumentOptions {
+  readonly version?: string | undefined;
   readonly pages?: ReadonlyArray<PdfPageSpec> | undefined;
   readonly metadata?: PdfMetadata | undefined;
 }
 
+export interface LoadOptions {
+  readonly limits?: Partial<Limits.PdfLimits> | undefined;
+}
+
 export interface SaveOptions {
   readonly maxBytes?: number | undefined;
+  readonly useObjectStreams?: boolean | undefined;
+  readonly version?: string | undefined;
+  readonly compress?: Writer.CompressFn | undefined;
+  readonly id?: readonly [Uint8Array, Uint8Array] | undefined;
 }
 
 export const LETTER_PAGE: PdfPageSpec = { width: 612, height: 792 };
 
 export interface PdfDocument extends Pipeable.Pipeable {
   readonly [TypeId]: TypeId;
-  readonly version: "1.7";
+  readonly version: string;
+  readonly objects: ReadonlyMap<number, PdfObject>;
+  readonly generations: ReadonlyMap<number, number>;
+  readonly catalogRef: PdfRef;
+  readonly infoRef?: PdfRef | undefined;
+  readonly trailer: PdfDict;
+  readonly startXref?: number | undefined;
+  readonly nextObjectNumber: number;
+  readonly pages: ReadonlyArray<PdfPageSpec>;
+  readonly metadata: PdfMetadata;
+}
+
+interface PdfDocumentInit {
+  readonly version: string;
+  readonly objects: ReadonlyMap<number, PdfObject>;
+  readonly generations: ReadonlyMap<number, number>;
+  readonly catalogRef: PdfRef;
+  readonly infoRef?: PdfRef | undefined;
+  readonly trailer: PdfDict;
+  readonly startXref?: number | undefined;
+  readonly nextObjectNumber: number;
   readonly pages: ReadonlyArray<PdfPageSpec>;
   readonly metadata: PdfMetadata;
 }
@@ -41,178 +98,581 @@ const DocumentProto: Pipeable.Pipeable = {
   },
 };
 
-const makeDocument = (pages: ReadonlyArray<PdfPageSpec>, metadata: PdfMetadata): PdfDocument =>
+const makeDocument = (init: PdfDocumentInit): PdfDocument =>
   Object.assign(Object.create(DocumentProto) as Pipeable.Pipeable, {
     [TypeId]: TypeId as TypeId,
-    version: "1.7" as const,
-    pages: [...pages],
-    metadata: { ...metadata },
+    version: init.version,
+    objects: init.objects,
+    generations: init.generations,
+    catalogRef: init.catalogRef,
+    infoRef: init.infoRef,
+    trailer: init.trailer,
+    startXref: init.startXref,
+    nextObjectNumber: init.nextObjectNumber,
+    pages: [...init.pages],
+    metadata: { ...init.metadata },
   });
 
 export const isPdfDocument = (value: unknown): value is PdfDocument =>
   typeof value === "object" && value !== null && TypeId in value;
 
-export const create = (options?: CreateDocumentOptions): Effect.Effect<PdfDocument> =>
-  Effect.sync(() =>
-    makeDocument(options?.pages ?? [LETTER_PAGE], {
-      producer: "effect-pdf",
-      ...options?.metadata,
-    }),
-  );
-
-export const addPage: {
-  (page?: PdfPageSpec): (self: PdfDocument) => PdfDocument;
-  (self: PdfDocument, page?: PdfPageSpec): PdfDocument;
-} = Fn.dual(
-  (args) => isPdfDocument(args[0]),
-  (self: PdfDocument, page: PdfPageSpec = LETTER_PAGE): PdfDocument =>
-    makeDocument([...self.pages, page], self.metadata),
-);
-
-export const setMetadata: {
-  (metadata: PdfMetadata): (self: PdfDocument) => PdfDocument;
-  (self: PdfDocument, metadata: PdfMetadata): PdfDocument;
-} = Fn.dual(2, (self: PdfDocument, metadata: PdfMetadata): PdfDocument =>
-  makeDocument(self.pages, { ...self.metadata, ...metadata }),
-);
-
-const textEncoder = new TextEncoder();
-
-const escapePdfLiteral = (value: string): string =>
-  value
-    .replaceAll("\\", "\\\\")
-    .replaceAll("(", "\\(")
-    .replaceAll(")", "\\)")
-    .replaceAll("\r", "\\r")
-    .replaceAll("\n", "\\n");
-
-const formatNumber = (value: number): string => {
-  if (Number.isInteger(value)) {
-    return String(value);
-  }
-  return Number(value.toFixed(6)).toString();
-};
-
-const serializeMetadataEntries = (metadata: PdfMetadata): ReadonlyArray<string> => {
-  const pairs: Array<readonly [string, string | undefined]> = [
+const buildInfoDict = (metadata: PdfMetadata, existing?: PdfDict): PdfDict => {
+  const entries = new Map<string, PdfObject>(existing?.entries ?? []);
+  const pairs: ReadonlyArray<readonly [string, string | undefined]> = [
     ["Title", metadata.title],
     ["Author", metadata.author],
     ["Subject", metadata.subject],
     ["Creator", metadata.creator],
     ["Producer", metadata.producer],
   ];
-  const entries: Array<string> = [];
   for (const [key, value] of pairs) {
     if (value !== undefined) {
-      entries.push(`/${key} (${escapePdfLiteral(value)})`);
+      entries.set(key, pdfString(value));
     }
   }
-  return entries;
+  return pdfDict(entries);
 };
 
-const concatBytes = (chunks: ReadonlyArray<Uint8Array>): Uint8Array => {
-  let total = 0;
-  for (const chunk of chunks) {
-    total += chunk.byteLength;
+const decodePdfTextString = (obj: PdfObject | undefined): string | undefined => {
+  if (obj === undefined) {
+    return undefined;
   }
-  const output = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    output.set(chunk, offset);
-    offset += chunk.byteLength;
+  if (isPdfString(obj)) {
+    const raw = obj.value;
+    if (raw.length >= 2 && raw.charCodeAt(0) === 0xfe && raw.charCodeAt(1) === 0xff) {
+      let decoded = "";
+      for (let i = 2; i + 1 < raw.length; i += 2) {
+        decoded += String.fromCharCode((raw.charCodeAt(i) << 8) | raw.charCodeAt(i + 1));
+      }
+      return decoded;
+    }
+    return raw;
   }
-  return output;
+  if (isPdfHexString(obj)) {
+    const bytes = obj.bytes;
+    if (bytes.byteLength >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+      let decoded = "";
+      for (let i = 2; i + 1 < bytes.byteLength; i += 2) {
+        decoded += String.fromCharCode(((bytes[i] ?? 0) << 8) | (bytes[i + 1] ?? 0));
+      }
+      return decoded;
+    }
+    let decoded = "";
+    for (let i = 0; i < bytes.byteLength; i++) {
+      decoded += String.fromCharCode(bytes[i] ?? 0);
+    }
+    return decoded;
+  }
+  return undefined;
 };
 
-const serializeDocument = (doc: PdfDocument): Uint8Array => {
-  const chunks: Array<Uint8Array> = [];
-  let cursor = 0;
-
-  const pushBytes = (bytes: Uint8Array): void => {
-    chunks.push(bytes);
-    cursor += bytes.byteLength;
+const extractMetadata = (
+  resolveObj: (obj: PdfObject | undefined) => PdfObject | undefined,
+  infoEntry: PdfObject | undefined,
+): PdfMetadata => {
+  const infoObj = resolveObj(infoEntry);
+  if (infoObj === undefined || !isPdfDict(infoObj)) {
+    return {};
+  }
+  const title = decodePdfTextString(resolveObj(infoObj.entries.get("Title")));
+  const author = decodePdfTextString(resolveObj(infoObj.entries.get("Author")));
+  const subject = decodePdfTextString(resolveObj(infoObj.entries.get("Subject")));
+  const creator = decodePdfTextString(resolveObj(infoObj.entries.get("Creator")));
+  const producer = decodePdfTextString(resolveObj(infoObj.entries.get("Producer")));
+  return {
+    ...(title !== undefined ? { title } : {}),
+    ...(author !== undefined ? { author } : {}),
+    ...(subject !== undefined ? { subject } : {}),
+    ...(creator !== undefined ? { creator } : {}),
+    ...(producer !== undefined ? { producer } : {}),
   };
+};
 
-  const pushAscii = (text: string): void => {
-    pushBytes(textEncoder.encode(text));
+const parseMediaBox = (
+  resolveObj: (obj: PdfObject | undefined) => PdfObject | undefined,
+  boxObj: PdfObject | undefined,
+): PdfPageSpec | undefined => {
+  const resolved = resolveObj(boxObj);
+  if (resolved === undefined || !isPdfArray(resolved) || resolved.items.length < 4) {
+    return undefined;
+  }
+  const n0 = resolveObj(resolved.items[0]);
+  const n1 = resolveObj(resolved.items[1]);
+  const n2 = resolveObj(resolved.items[2]);
+  const n3 = resolveObj(resolved.items[3]);
+  if (
+    n0 === undefined ||
+    n1 === undefined ||
+    n2 === undefined ||
+    n3 === undefined ||
+    !isPdfNumber(n0) ||
+    !isPdfNumber(n1) ||
+    !isPdfNumber(n2) ||
+    !isPdfNumber(n3)
+  ) {
+    return undefined;
+  }
+  return {
+    width: Math.abs(n2.value - n0.value),
+    height: Math.abs(n3.value - n1.value),
   };
+};
 
-  // PDF 1.7 header + binary comment marker (ISO 32000-1 §7.5.2)
-  pushBytes(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a]));
-  pushBytes(new Uint8Array([0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
+const collectPages = (
+  resolveObj: (obj: PdfObject | undefined) => PdfObject | undefined,
+  pagesEntry: PdfObject | undefined,
+  limits: Limits.PdfLimits,
+): Effect.Effect<ReadonlyArray<PdfPageSpec>, PdfLimitError> =>
+  Effect.gen(function* () {
+    const pages: Array<PdfPageSpec> = [];
+    const visited = new Set<number>();
 
-  const metadataEntries = serializeMetadataEntries(doc.metadata);
-  const hasInfo = metadataEntries.length > 0;
-  const infoObjectNumber = hasInfo ? 3 : undefined;
-  const firstPageObjectNumber = hasInfo ? 4 : 3;
+    const walk = (
+      nodeRefOrObj: PdfObject | undefined,
+      inheritedMediaBox: PdfPageSpec | undefined,
+      depth: number,
+    ): Effect.Effect<void, PdfLimitError> =>
+      Effect.gen(function* () {
+        yield* Limits.checkMaxDepth(depth, limits);
+        if (nodeRefOrObj === undefined) {
+          return;
+        }
+        if (isPdfRef(nodeRefOrObj)) {
+          if (visited.has(nodeRefOrObj.objectNumber)) {
+            return;
+          }
+          visited.add(nodeRefOrObj.objectNumber);
+        }
 
-  const pageRefs = doc.pages.map((_, idx) => `${firstPageObjectNumber + idx} 0 R`);
+        const node = resolveObj(nodeRefOrObj);
+        if (node === undefined || !isPdfDict(node)) {
+          return;
+        }
 
-  const offsets: Array<number> = [];
-  const writeIndirectObject = (objectNumber: number, body: string): void => {
-    offsets[objectNumber] = cursor;
-    pushAscii(`${objectNumber} 0 obj\n${body}\nendobj\n`);
-  };
+        const mediaBox =
+          parseMediaBox(resolveObj, node.entries.get("MediaBox")) ?? inheritedMediaBox;
+        const typeObj = resolveObj(node.entries.get("Type"));
+        const nodeType = typeObj !== undefined && isPdfName(typeObj) ? typeObj.value : undefined;
 
-  // 1: Catalog
-  writeIndirectObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        if (nodeType === "Page") {
+          pages.push(mediaBox ?? LETTER_PAGE);
+          yield* Limits.checkMaxPages(pages.length, limits);
+          return;
+        }
 
-  // 2: Pages tree
-  writeIndirectObject(
-    2,
-    `<< /Type /Pages /Kids [${pageRefs.join(" ")}] /Count ${doc.pages.length} >>`,
+        const countObj = resolveObj(node.entries.get("Count"));
+        if (countObj !== undefined && isPdfNumber(countObj)) {
+          yield* Limits.checkMaxPages(countObj.value, limits);
+        }
+
+        const kidsObj = resolveObj(node.entries.get("Kids"));
+        if (kidsObj !== undefined && isPdfArray(kidsObj)) {
+          for (const kid of kidsObj.items) {
+            yield* walk(kid, mediaBox, depth + 1);
+          }
+        }
+      });
+
+    yield* walk(pagesEntry, undefined, 0);
+    return pages;
+  });
+
+const isInternalStreamObject = (obj: PdfObject): boolean => {
+  if (!isPdfStream(obj)) {
+    return false;
+  }
+  const typeEntry = obj.dict.entries.get("Type");
+  return (
+    typeEntry !== undefined &&
+    isPdfName(typeEntry) &&
+    (typeEntry.value === "ObjStm" || typeEntry.value === "XRef")
   );
-
-  // 3 (optional): Info dictionary
-  if (infoObjectNumber !== undefined) {
-    writeIndirectObject(infoObjectNumber, `<< ${metadataEntries.join(" ")} >>`);
-  }
-
-  // Page objects
-  for (let i = 0; i < doc.pages.length; i++) {
-    const page = doc.pages[i]!;
-    const objectNumber = firstPageObjectNumber + i;
-    const mediaBox = `[0 0 ${formatNumber(page.width)} ${formatNumber(page.height)}]`;
-    writeIndirectObject(objectNumber, `<< /Type /Page /Parent 2 0 R /MediaBox ${mediaBox} >>`);
-  }
-
-  const totalObjects = firstPageObjectNumber + doc.pages.length;
-  const xrefOffset = cursor;
-
-  pushAscii(`xref\n0 ${totalObjects}\n`);
-  pushAscii("0000000000 65535 f \n");
-  for (let objNum = 1; objNum < totalObjects; objNum++) {
-    const objOffset = offsets[objNum] ?? 0;
-    pushAscii(`${String(objOffset).padStart(10, "0")} 00000 n \n`);
-  }
-
-  const infoRef = infoObjectNumber !== undefined ? ` /Info ${infoObjectNumber} 0 R` : "";
-  pushAscii(
-    `trailer\n<< /Size ${totalObjects} /Root 1 0 R${infoRef} >>\nstartxref\n${xrefOffset}\n%%EOF\n`,
-  );
-
-  return concatBytes(chunks);
 };
 
-export const save: {
-  (options?: SaveOptions): (self: PdfDocument) => Effect.Effect<Uint8Array, PdfLimitError>;
-  (self: PdfDocument, options?: SaveOptions): Effect.Effect<Uint8Array, PdfLimitError>;
+export const create = (options?: CreateDocumentOptions): Effect.Effect<PdfDocument> =>
+  Effect.sync(() => {
+    const version = options?.version ?? "1.7";
+    const pageSpecs = options?.pages ?? [LETTER_PAGE];
+    const metadata: PdfMetadata = {
+      producer: "effect-pdf",
+      ...options?.metadata,
+    };
+
+    const objects = new Map<number, PdfObject>();
+    const generations = new Map<number, number>();
+
+    const catalogRef = pdfRef(1, 0);
+    const pagesRef = pdfRef(2, 0);
+
+    const infoDict = buildInfoDict(metadata);
+    const hasInfo = infoDict.entries.size > 0;
+    const infoRef = hasInfo ? pdfRef(3, 0) : undefined;
+    const firstPageObjNum = hasInfo ? 4 : 3;
+
+    const pageRefs: Array<PdfRef> = [];
+    for (let i = 0; i < pageSpecs.length; i++) {
+      const spec = pageSpecs[i]!;
+      const objNum = firstPageObjNum + i;
+      pageRefs.push(pdfRef(objNum, 0));
+      objects.set(
+        objNum,
+        pdfDict([
+          ["Type", pdfName("Page")],
+          ["Parent", pagesRef],
+          [
+            "MediaBox",
+            pdfArray([pdfNumber(0), pdfNumber(0), pdfNumber(spec.width), pdfNumber(spec.height)]),
+          ],
+        ]),
+      );
+      generations.set(objNum, 0);
+    }
+
+    objects.set(
+      1,
+      pdfDict([
+        ["Type", pdfName("Catalog")],
+        ["Pages", pagesRef],
+      ]),
+    );
+    generations.set(1, 0);
+
+    objects.set(
+      2,
+      pdfDict([
+        ["Type", pdfName("Pages")],
+        ["Kids", pdfArray(pageRefs)],
+        ["Count", pdfNumber(pageRefs.length)],
+      ]),
+    );
+    generations.set(2, 0);
+
+    if (infoRef !== undefined) {
+      objects.set(infoRef.objectNumber, infoDict);
+      generations.set(infoRef.objectNumber, 0);
+    }
+
+    const nextObjectNumber = firstPageObjNum + pageSpecs.length;
+    const trailerEntries: Array<readonly [string, PdfObject]> = [
+      ["Size", pdfNumber(nextObjectNumber)],
+      ["Root", catalogRef],
+    ];
+    if (infoRef !== undefined) {
+      trailerEntries.push(["Info", infoRef]);
+    }
+
+    return makeDocument({
+      version,
+      objects,
+      generations,
+      catalogRef,
+      infoRef,
+      trailer: pdfDict(trailerEntries),
+      nextObjectNumber,
+      pages: pageSpecs,
+      metadata,
+    });
+  });
+
+export const load = (
+  bytes: Uint8Array,
+  options?: LoadOptions,
+): Effect.Effect<
+  PdfDocument,
+  PdfParseError | PdfEncryptedError | PdfCompressionError | PdfLimitError
+> =>
+  Effect.gen(function* () {
+    const limits = yield* Limits.getLimits(options?.limits);
+    const parsed = yield* Parser.parsePdf(bytes, {
+      limits,
+      decodeStream: (data, filters, decodeParms) =>
+        Codec.decodeFilterChain(data, filters, decodeParms, {
+          maxDecompressedBytes: limits.maxDecompressedBytes,
+          maxInflationRatio: limits.maxInflationRatio,
+        }),
+    });
+
+    const rootEntry = parsed.trailer.entries.get("Root");
+    if (rootEntry === undefined || !isPdfRef(rootEntry)) {
+      return yield* Effect.fail(
+        new PdfParseError({
+          message: "PDF trailer is missing an indirect /Root catalog reference",
+        }),
+      );
+    }
+
+    const infoEntry = parsed.trailer.entries.get("Info");
+    const infoRef = infoEntry !== undefined && isPdfRef(infoEntry) ? infoEntry : undefined;
+
+    const objects = new Map<number, PdfObject>();
+    const generations = new Map<number, number>();
+    let maxObjectNumber = rootEntry.objectNumber;
+    if (infoRef !== undefined && infoRef.objectNumber > maxObjectNumber) {
+      maxObjectNumber = infoRef.objectNumber;
+    }
+
+    for (const [objNum, obj] of parsed.objects) {
+      if (objNum > maxObjectNumber) {
+        maxObjectNumber = objNum;
+      }
+      if (isInternalStreamObject(obj)) {
+        continue;
+      }
+      objects.set(objNum, obj);
+      generations.set(objNum, parsed.generations.get(objNum) ?? 0);
+    }
+
+    const catalogObj = parsed.resolve(rootEntry);
+    if (catalogObj === undefined || !isPdfDict(catalogObj)) {
+      return yield* Effect.fail(
+        new PdfParseError({
+          message: `PDF catalog object ${rootEntry.objectNumber} is missing or not a dictionary`,
+          objectNumber: rootEntry.objectNumber,
+        }),
+      );
+    }
+
+    const pages = yield* collectPages(parsed.resolve, catalogObj.entries.get("Pages"), limits);
+    const metadata = extractMetadata(parsed.resolve, infoEntry);
+
+    return makeDocument({
+      version: parsed.version,
+      objects,
+      generations,
+      catalogRef: rootEntry,
+      infoRef,
+      trailer: parsed.trailer,
+      startXref: parsed.startXref,
+      nextObjectNumber: maxObjectNumber + 1,
+      pages,
+      metadata,
+    });
+  });
+
+export const getObject: {
+  (ref: PdfRef | number): (self: PdfDocument) => PdfObject | undefined;
+  (self: PdfDocument, ref: PdfRef | number): PdfObject | undefined;
+} = Fn.dual(2, (self: PdfDocument, ref: PdfRef | number): PdfObject | undefined => {
+  if (typeof ref === "number") {
+    return self.objects.get(ref);
+  }
+  const gen = self.generations.get(ref.objectNumber);
+  if (gen !== undefined && gen !== ref.generation) {
+    return undefined;
+  }
+  return self.objects.get(ref.objectNumber);
+});
+
+export const resolve: {
+  (obj: PdfObject | undefined): (self: PdfDocument) => PdfObject | undefined;
+  (self: PdfDocument, obj: PdfObject | undefined): PdfObject | undefined;
+} = Fn.dual(2, (self: PdfDocument, obj: PdfObject | undefined): PdfObject | undefined => {
+  let current = obj;
+  const seen = new Set<number>();
+  while (current !== undefined && isPdfRef(current)) {
+    if (seen.has(current.objectNumber)) {
+      return undefined;
+    }
+    seen.add(current.objectNumber);
+    current = getObject(self, current);
+  }
+  return current;
+});
+
+export const getCatalog = (self: PdfDocument): PdfDict | undefined => {
+  const catalog = resolve(self, self.catalogRef);
+  return catalog !== undefined && isPdfDict(catalog) ? catalog : undefined;
+};
+
+export const allocateObject: {
+  (obj: PdfObject, generation?: number): (self: PdfDocument) => readonly [PdfRef, PdfDocument];
+  (self: PdfDocument, obj: PdfObject, generation?: number): readonly [PdfRef, PdfDocument];
 } = Fn.dual(
   (args) => isPdfDocument(args[0]),
-  (self: PdfDocument, options?: SaveOptions): Effect.Effect<Uint8Array, PdfLimitError> =>
-    Effect.suspend(() => {
-      const bytes = serializeDocument(self);
-      const maxBytes = options?.maxBytes;
-      if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
-        return Effect.fail(
-          new PdfLimitError({
-            message: `Serialized PDF (${bytes.byteLength} bytes) exceeds maxBytes limit (${maxBytes})`,
-            limit: "maxBytes",
-            actual: bytes.byteLength,
-            max: maxBytes,
-          }),
-        );
+  (self: PdfDocument, obj: PdfObject, generation = 0): readonly [PdfRef, PdfDocument] => {
+    const objectNumber = self.nextObjectNumber;
+    const ref = pdfRef(objectNumber, generation);
+    const objects = new Map(self.objects);
+    objects.set(objectNumber, obj);
+    const generations = new Map(self.generations);
+    generations.set(objectNumber, generation);
+    const nextDoc = makeDocument({
+      ...self,
+      objects,
+      generations,
+      nextObjectNumber: objectNumber + 1,
+    });
+    return [ref, nextDoc] as const;
+  },
+);
+
+export const setObject: {
+  (ref: PdfRef | number, obj: PdfObject, generation?: number): (self: PdfDocument) => PdfDocument;
+  (self: PdfDocument, ref: PdfRef | number, obj: PdfObject, generation?: number): PdfDocument;
+} = Fn.dual(
+  (args) => isPdfDocument(args[0]),
+  (self: PdfDocument, ref: PdfRef | number, obj: PdfObject, generation?: number): PdfDocument => {
+    const objectNumber = typeof ref === "number" ? ref : ref.objectNumber;
+    const resolvedGen =
+      generation ??
+      (typeof ref === "number" ? (self.generations.get(objectNumber) ?? 0) : ref.generation);
+    const objects = new Map(self.objects);
+    objects.set(objectNumber, obj);
+    const generations = new Map(self.generations);
+    generations.set(objectNumber, resolvedGen);
+    return makeDocument({
+      ...self,
+      objects,
+      generations,
+      nextObjectNumber: Math.max(self.nextObjectNumber, objectNumber + 1),
+    });
+  },
+);
+
+export const deleteObject: {
+  (ref: PdfRef | number): (self: PdfDocument) => PdfDocument;
+  (self: PdfDocument, ref: PdfRef | number): PdfDocument;
+} = Fn.dual(2, (self: PdfDocument, ref: PdfRef | number): PdfDocument => {
+  const objectNumber = typeof ref === "number" ? ref : ref.objectNumber;
+  if (!self.objects.has(objectNumber)) {
+    return self;
+  }
+  const objects = new Map(self.objects);
+  objects.delete(objectNumber);
+  const generations = new Map(self.generations);
+  generations.delete(objectNumber);
+  return makeDocument({
+    ...self,
+    objects,
+    generations,
+  });
+});
+
+export const addPage: {
+  (page?: PdfPageSpec): (self: PdfDocument) => PdfDocument;
+  (self: PdfDocument, page?: PdfPageSpec): PdfDocument;
+} = Fn.dual(
+  (args) => isPdfDocument(args[0]),
+  (self: PdfDocument, page: PdfPageSpec = LETTER_PAGE): PdfDocument => {
+    const catalog = getCatalog(self);
+    if (catalog === undefined) {
+      return makeDocument({
+        ...self,
+        pages: [...self.pages, page],
+      });
+    }
+
+    const pagesEntry = catalog.entries.get("Pages");
+    const pagesRef = pagesEntry !== undefined && isPdfRef(pagesEntry) ? pagesEntry : undefined;
+    const resolvedPages = resolve(self, pagesEntry);
+
+    if (pagesRef === undefined || resolvedPages === undefined || !isPdfDict(resolvedPages)) {
+      return makeDocument({
+        ...self,
+        pages: [...self.pages, page],
+      });
+    }
+
+    const pageDict = pdfDict([
+      ["Type", pdfName("Page")],
+      ["Parent", pagesRef],
+      [
+        "MediaBox",
+        pdfArray([pdfNumber(0), pdfNumber(0), pdfNumber(page.width), pdfNumber(page.height)]),
+      ],
+    ]);
+
+    const [pageRef, docWithPage] = allocateObject(self, pageDict);
+
+    const existingKidsObj = resolve(docWithPage, resolvedPages.entries.get("Kids"));
+    const existingKids =
+      existingKidsObj !== undefined && isPdfArray(existingKidsObj) ? existingKidsObj.items : [];
+    const existingCountObj = resolve(docWithPage, resolvedPages.entries.get("Count"));
+    const existingCount =
+      existingCountObj !== undefined && isPdfNumber(existingCountObj)
+        ? existingCountObj.value
+        : self.pages.length;
+
+    const updatedPagesEntries = new Map(resolvedPages.entries);
+    updatedPagesEntries.set("Kids", pdfArray([...existingKids, pageRef]));
+    updatedPagesEntries.set("Count", pdfNumber(existingCount + 1));
+
+    const updated = setObject(docWithPage, pagesRef, pdfDict(updatedPagesEntries));
+    return makeDocument({
+      ...updated,
+      pages: [...self.pages, page],
+    });
+  },
+);
+
+export const setMetadata: {
+  (metadata: PdfMetadata): (self: PdfDocument) => PdfDocument;
+  (self: PdfDocument, metadata: PdfMetadata): PdfDocument;
+} = Fn.dual(2, (self: PdfDocument, metadata: PdfMetadata): PdfDocument => {
+  const mergedMetadata: PdfMetadata = { ...self.metadata, ...metadata };
+  const existingInfo = self.infoRef !== undefined ? resolve(self, self.infoRef) : undefined;
+  const infoDict = buildInfoDict(
+    mergedMetadata,
+    existingInfo !== undefined && isPdfDict(existingInfo) ? existingInfo : undefined,
+  );
+
+  if (self.infoRef !== undefined) {
+    const updated = setObject(self, self.infoRef, infoDict);
+    return makeDocument({
+      ...updated,
+      metadata: mergedMetadata,
+    });
+  }
+
+  const [newInfoRef, docWithInfo] = allocateObject(self, infoDict);
+  const trailerEntries = new Map(docWithInfo.trailer.entries);
+  trailerEntries.set("Info", newInfoRef);
+  return makeDocument({
+    ...docWithInfo,
+    infoRef: newInfoRef,
+    trailer: pdfDict(trailerEntries),
+    metadata: mergedMetadata,
+  });
+});
+
+export const save: {
+  (
+    options?: SaveOptions,
+  ): (self: PdfDocument) => Effect.Effect<Uint8Array, PdfCompressionError | PdfLimitError>;
+  (
+    self: PdfDocument,
+    options?: SaveOptions,
+  ): Effect.Effect<Uint8Array, PdfCompressionError | PdfLimitError>;
+} = Fn.dual(
+  (args) => isPdfDocument(args[0]),
+  (
+    self: PdfDocument,
+    options?: SaveOptions,
+  ): Effect.Effect<Uint8Array, PdfCompressionError | PdfLimitError> =>
+    Effect.gen(function* () {
+      const limits = yield* Limits.getLimits(
+        options?.maxBytes !== undefined ? { maxBytes: options.maxBytes } : undefined,
+      );
+
+      const indirectObjects: Array<Writer.IndirectObject> = [];
+      for (const [objectNumber, object] of self.objects) {
+        indirectObjects.push({
+          objectNumber,
+          generation: self.generations.get(objectNumber) ?? 0,
+          object,
+        });
       }
-      return Effect.succeed(bytes);
+
+      const bytes = yield* Writer.writePdf(indirectObjects, {
+        version: options?.version ?? self.version,
+        rootRef: self.catalogRef,
+        infoRef: self.infoRef,
+        id: options?.id,
+        useObjectStreams: options?.useObjectStreams,
+        compress: options?.compress ?? (options?.useObjectStreams ? Codec.flateEncode : undefined),
+      });
+
+      yield* Limits.checkMaxBytes(bytes.byteLength, limits);
+      return bytes;
     }),
 );

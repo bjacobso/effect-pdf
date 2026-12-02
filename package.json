@@ -1,6 +1,6 @@
 {
   "name": "effect-pdf",
-  "version": "0.0.0-stage",
+  "version": "0.0.1",
   "description": "Effect-native PDF parsing, creation, manipulation, and AcroForm engine",
   "keywords": [
     "acroform",
@@ -38,9 +38,29 @@
       "types": "./dist/Diagnostic.d.ts",
       "import": "./dist/Diagnostic.js"
     },
+    "./Limits": {
+      "types": "./dist/Limits.d.ts",
+      "import": "./dist/Limits.js"
+    },
+    "./Codec": {
+      "types": "./dist/Codec.d.ts",
+      "import": "./dist/Codec.js"
+    },
     "./Object": {
       "types": "./dist/Object.d.ts",
       "import": "./dist/Object.js"
+    },
+    "./Writer": {
+      "types": "./dist/Writer.d.ts",
+      "import": "./dist/Writer.js"
+    },
+    "./Lexer": {
+      "types": "./dist/Lexer.d.ts",
+      "import": "./dist/Lexer.js"
+    },
+    "./Parser": {
+      "types": "./dist/Parser.d.ts",
+      "import": "./dist/Parser.js"
     },
     "./Document": {
       "types": "./dist/Document.d.ts",
