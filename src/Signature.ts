@@ -471,7 +471,7 @@ export interface ParsedCmsSignedData {
   readonly signerCertificate: Asn1.X509Certificate;
 }
 
-export const parseCmsSignedData = (cmsDer: Uint8Array): ParsedCmsSignedData => {
+const parseCmsSignedDataRaw = (cmsDer: Uint8Array): ParsedCmsSignedData => {
   const { node: contentInfo } = Asn1.decodeDerAt(cmsDer, 0);
   if (
     contentInfo.tag !== Asn1.ASN1_TAG_SEQUENCE ||
@@ -659,6 +659,18 @@ export const parseCmsSignedData = (cmsDer: Uint8Array): ParsedCmsSignedData => {
     signerCertificate,
   };
 };
+
+export const parseCmsSignedData = (
+  cmsDer: Uint8Array,
+): Effect.Effect<ParsedCmsSignedData, PdfSignatureError> =>
+  Effect.try({
+    try: () => parseCmsSignedDataRaw(cmsDer),
+    catch: (cause) =>
+      new PdfSignatureError({
+        message: `Failed to parse CMS SignedData: ${cause instanceof Error ? cause.message : String(cause)}`,
+        cause,
+      }),
+  });
 
 const pad2 = (n: number): string => String(n).padStart(2, "0");
 
@@ -1275,12 +1287,7 @@ const verifySingleSignature = (
       };
     }
 
-    const cmsResult = yield* Effect.either(
-      Effect.try({
-        try: () => parseCmsSignedData(contentsBytes),
-        catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
-      }),
-    );
+    const cmsResult = yield* Effect.either(parseCmsSignedData(contentsBytes));
 
     if (cmsResult._tag === "Left") {
       return {
@@ -1295,7 +1302,7 @@ const verifySingleSignature = (
         signingTime: dictSigningTime,
         subFilter,
         byteRange,
-        error: `Failed to parse CMS SignedData: ${cmsResult.left}`,
+        error: cmsResult.left.message,
       };
     }
 
@@ -1325,7 +1332,9 @@ const verifySingleSignature = (
     const computedDigest = digestEither.right;
 
     const integrityValid =
-      cms.messageDigest !== undefined ? bytesEqual(computedDigest, cms.messageDigest) : true;
+      cms.signedAttrsSetDer !== undefined
+        ? cms.messageDigest !== undefined && bytesEqual(computedDigest, cms.messageDigest)
+        : true;
 
     const verifyPayload = cms.signedAttrsSetDer ?? signedBytes;
     const sigVerifyEither = yield* Effect.either(

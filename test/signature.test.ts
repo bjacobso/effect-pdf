@@ -473,6 +473,110 @@ describe("PDF digital signatures (signPdf & verifySignatures)", () => {
     expect(sig2.signerCommonName).toBe("P256 Counter Signer");
   });
 
+  it("rejects CMS SignedData with signedAttrs missing messageDigest and returns typed PdfSignatureError from parseCmsSignedData", async () => {
+    // parseCmsSignedData returns typed PdfSignatureError on malformed input
+    const badExit = await Effect.runPromise(
+      Effect.either(Signature.parseCmsSignedData(new Uint8Array([0x01, 0x02]))),
+    );
+    expect(badExit._tag).toBe("Left");
+    if (badExit._tag === "Left") {
+      expect(badExit.left._tag).toBe("PdfSignatureError");
+    }
+
+    // Build a PDF signed with a CMS whose signedAttrs omits messageDigest (RFC 5652 §5.3 violation)
+    const basePdf = await makeSamplePdf();
+    const { keyPair, certificateDer } = await generateEcdsaKeyAndCert("P-256", "NoDigest Signer");
+    const parsedCert = Asn1.parseX509Certificate(certificateDer);
+
+    const signedPdf = await Effect.runPromise(
+      Signature.signPdf(basePdf, {
+        signer: Signature.makeWebCryptoSigner({
+          privateKey: keyPair.privateKey,
+          certificateDer,
+        }),
+      }),
+    );
+
+    // Construct a validly signed CMS whose signedAttrs only has contentType (no messageDigest)
+    const signedAttrsSet = Asn1.derSet([
+      Asn1.derSequence([
+        Asn1.derOid(Asn1.OID.CONTENT_TYPE),
+        Asn1.derSet([Asn1.derOid(Asn1.OID.CMS_DATA)]),
+      ]),
+    ]);
+    const signedAttrsSetDer = Asn1.encodeDer(signedAttrsSet);
+    const rawSig = new Uint8Array(
+      await globalThis.crypto.subtle.sign(
+        { name: "ECDSA", hash: { name: "SHA-256" } },
+        keyPair.privateKey,
+        new Uint8Array(signedAttrsSetDer),
+      ),
+    );
+    const derSig = Asn1.ecdsaRawToDer(rawSig);
+    const digestAlgNode = Asn1.derSequence([Asn1.derOid(Asn1.OID.SHA256), Asn1.derNull()]);
+    const signerInfo = Asn1.derSequence([
+      Asn1.derInteger(1),
+      Asn1.derSequence([
+        Asn1.decodeDer(parsedCert.issuerDer),
+        Asn1.derInteger(parsedCert.serialNumber),
+      ]),
+      digestAlgNode,
+      Asn1.derContext(0, signedAttrsSet.children ?? []),
+      Asn1.derSequence([Asn1.derOid(Asn1.OID.ECDSA_WITH_SHA256)]),
+      Asn1.derOctetString(derSig),
+    ]);
+    const craftedCms = Asn1.encodeDer(
+      Asn1.derSequence([
+        Asn1.derOid(Asn1.OID.CMS_SIGNED_DATA),
+        Asn1.derContext(0, [
+          Asn1.derSequence([
+            Asn1.derInteger(1),
+            Asn1.derSet([digestAlgNode]),
+            Asn1.derSequence([Asn1.derOid(Asn1.OID.CMS_DATA)]),
+            Asn1.derContext(0, [Asn1.decodeDer(certificateDer)]),
+            Asn1.derSet([signerInfo]),
+          ]),
+        ]),
+      ]),
+    );
+
+    // Splice craftedCms hex into the /Contents <...> slot of signedPdf
+    const patched = new Uint8Array(signedPdf);
+    const marker = new TextEncoder().encode("/Contents <");
+    let contentsStart = -1;
+    for (let i = 0; i <= patched.byteLength - marker.byteLength; i++) {
+      let ok = true;
+      for (let j = 0; j < marker.byteLength; j++) {
+        if (patched[i + j] !== marker[j]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        contentsStart = i + marker.byteLength;
+        break;
+      }
+    }
+    expect(contentsStart).toBeGreaterThan(0);
+    let contentsEnd = contentsStart;
+    while (contentsEnd < patched.byteLength && patched[contentsEnd] !== 0x3e) {
+      patched[contentsEnd] = 0x30; // zero-fill
+      contentsEnd += 1;
+    }
+    const hexChars = "0123456789ABCDEF";
+    for (let i = 0; i < craftedCms.byteLength; i++) {
+      const b = craftedCms[i]!;
+      patched[contentsStart + i * 2] = hexChars.charCodeAt((b >> 4) & 0x0f);
+      patched[contentsStart + i * 2 + 1] = hexChars.charCodeAt(b & 0x0f);
+    }
+
+    const results = await Effect.runPromise(Signature.verifySignatures(patched));
+    expect(results).toHaveLength(1);
+    expect(results[0]!.signatureValid).toBe(true);
+    expect(results[0]!.integrityValid).toBe(false);
+    expect(results[0]!.valid).toBe(false);
+  });
+
   it("bundles src/Asn1.ts and src/Signature.ts for browser with zero Node built-ins", async () => {
     for (const relPath of ["src/Asn1.ts", "src/Signature.ts"]) {
       const result = await esbuild.build({
