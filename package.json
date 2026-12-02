@@ -1,0 +1,90 @@
+{
+  "name": "effect-pdf",
+  "version": "0.0.0-stage",
+  "description": "Effect-native PDF parsing, creation, manipulation, and AcroForm engine",
+  "keywords": [
+    "acroform",
+    "document",
+    "effect",
+    "parser",
+    "pdf",
+    "pdf-generation",
+    "streaming",
+    "typescript"
+  ],
+  "homepage": "https://github.com/bjacobso/effect-pdf#readme",
+  "bugs": {
+    "url": "https://github.com/bjacobso/effect-pdf/issues"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bjacobso/effect-pdf.git"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md",
+    "SPEC.md"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./Diagnostic": {
+      "types": "./dist/Diagnostic.d.ts",
+      "import": "./dist/Diagnostic.js"
+    },
+    "./Object": {
+      "types": "./dist/Object.d.ts",
+      "import": "./dist/Object.js"
+    },
+    "./Document": {
+      "types": "./dist/Document.d.ts",
+      "import": "./dist/Document.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "pnpm build && vitest run",
+    "format": "oxfmt --write src test package.json tsconfig.json tsconfig.build.json .oxlintrc.json .oxfmtrc.json .github",
+    "format:check": "oxfmt --check src test package.json tsconfig.json tsconfig.build.json .oxlintrc.json .oxfmtrc.json .github",
+    "lint": "oxlint --deny-warnings src test",
+    "lint:fix": "pnpm lint --fix",
+    "check": "pnpm typecheck && pnpm test && pnpm lint && pnpm format:check",
+    "prepublishOnly": "pnpm check",
+    "changeset": "changeset",
+    "version-packages": "changeset version",
+    "release": "pnpm build && changeset publish"
+  },
+  "devDependencies": {
+    "@changesets/cli": "^3.1.0",
+    "@types/node": "22.15.30",
+    "effect": "3.22.2",
+    "esbuild": "0.25.5",
+    "oxfmt": "0.73.0",
+    "oxlint": "1.88.0",
+    "pdf-lib": "^1.17.1",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4"
+  },
+  "peerDependencies": {
+    "effect": "^3.22.2"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "packageManager": "pnpm@10.20.0"
+}
