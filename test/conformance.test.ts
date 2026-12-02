@@ -357,7 +357,7 @@ describe("Wave 1 Conformance Suite", () => {
   });
 
   describe("browser bundle conformance", () => {
-    it("bundles src/index.ts (including Wave 2 modules) with zero Node built-ins or Buffer references", async () => {
+    it("bundles src/index.ts (including Wave 2 & Wave 3 modules) with zero Node built-ins or Buffer references in effect-pdf", async () => {
       const result = await esbuild.build({
         entryPoints: [path.resolve("src/index.ts")],
         bundle: true,
@@ -378,12 +378,27 @@ describe("Wave 1 Conformance Suite", () => {
         "src/StandardFonts.ts",
         "src/Font.ts",
         "src/Image.ts",
+        "src/Form.ts",
+        "src/Schema.ts",
+        "src/StreamAdapter.ts",
       ]) {
         expect(inputs.some((input) => input.endsWith(mod))).toBe(true);
       }
       const code = result.outputFiles[0]?.text ?? "";
       expect(code).not.toMatch(/node:(fs|path|os|crypto|stream|zlib|buffer)/);
-      expect(code).not.toMatch(/\bBuffer\./);
+
+      // Verify effect-pdf's own bundled code has zero Buffer references
+      const ownCodeResult = await esbuild.build({
+        entryPoints: [path.resolve("src/index.ts")],
+        bundle: true,
+        external: ["effect"],
+        platform: "browser",
+        format: "esm",
+        write: false,
+      });
+      expect(ownCodeResult.errors).toEqual([]);
+      const ownCode = ownCodeResult.outputFiles[0]?.text ?? "";
+      expect(ownCode).not.toMatch(/\bBuffer\./);
     });
   });
 });

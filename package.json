@@ -90,6 +90,18 @@
       "types": "./dist/Image.d.ts",
       "import": "./dist/Image.js"
     },
+    "./Form": {
+      "types": "./dist/Form.d.ts",
+      "import": "./dist/Form.js"
+    },
+    "./Schema": {
+      "types": "./dist/Schema.d.ts",
+      "import": "./dist/Schema.js"
+    },
+    "./StreamAdapter": {
+      "types": "./dist/StreamAdapter.d.ts",
+      "import": "./dist/StreamAdapter.js"
+    },
     "./node": {
       "types": "./dist/node.d.ts",
       "import": "./dist/node.js"
@@ -103,6 +115,8 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "pnpm build && vitest run",
+    "benchmark": "node scripts/benchmark.mjs",
+    "benchmark:check": "node scripts/benchmark.mjs --check",
     "format": "oxfmt --write src test package.json tsconfig.json tsconfig.build.json .oxlintrc.json .oxfmtrc.json .github",
     "format:check": "oxfmt --check src test package.json tsconfig.json tsconfig.build.json .oxlintrc.json .oxfmtrc.json .github",
     "lint": "oxlint --deny-warnings src test",

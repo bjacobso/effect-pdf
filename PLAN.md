@@ -29,11 +29,11 @@
   - Text layout helpers (measurement, wrapping, encoding).
   - JPEG and PNG (with alpha `SMask`) image embedding.
 
-- [ ] **M5 — AcroForms & `Effect.Schema` Integration**
+- [x] **M5 — AcroForms & `Effect.Schema` Integration**
   - Read, create, fill, and flatten text, checkbox, radio, dropdown, and listbox fields.
   - Schema-typed form extraction and validation (`Effect.Schema`).
 
-- [ ] **M6 — Streaming, Encryption Detection & `1.0.0` Polish**
+- [x] **M6 — Streaming, Encryption Detection & `1.0.0` Polish**
   - `Effect.Stream` byte serialization and Web `ReadableStream` adapters.
   - Encryption dictionary inspection (`PdfEncryptedError` with handler metadata).
   - Benchmarks, conformance matrix, and API stabilization.
