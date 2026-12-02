@@ -1,5 +1,6 @@
 import { Effect } from "effect";
-import { PdfCompressionError } from "./Diagnostic.js";
+import { getCrypto } from "./Crypto.js";
+import { PdfCompressionError, PdfEncryptedError } from "./Diagnostic.js";
 import {
   type PdfDict,
   type PdfObject,
@@ -10,8 +11,10 @@ import {
   pdfHexString,
   pdfName,
   pdfNumber,
+  pdfRef,
   pdfStream,
 } from "./Object.js";
+import * as Security from "./Security.js";
 
 const textEncoder = new TextEncoder();
 
@@ -45,6 +48,7 @@ export interface WritePdfOptions {
   readonly id?: readonly [Uint8Array, Uint8Array] | undefined;
   readonly useObjectStreams?: boolean | undefined;
   readonly compress?: CompressFn | undefined;
+  readonly encryption?: Security.EncryptionOptions | undefined;
 }
 
 export interface IncrementalUpdateOptions {
@@ -354,6 +358,7 @@ const buildTrailerDict = (params: {
   readonly size: number;
   readonly rootRef: PdfRef;
   readonly infoRef?: PdfRef | undefined;
+  readonly encryptRef?: PdfRef | undefined;
   readonly id?: readonly [Uint8Array, Uint8Array] | undefined;
   readonly prev?: number | undefined;
 }): PdfDict => {
@@ -363,6 +368,9 @@ const buildTrailerDict = (params: {
   ];
   if (params.infoRef !== undefined) {
     entries.push(["Info", params.infoRef]);
+  }
+  if (params.encryptRef !== undefined) {
+    entries.push(["Encrypt", params.encryptRef]);
   }
   if (params.id !== undefined) {
     entries.push(["ID", pdfArray([pdfHexString(params.id[0]), pdfHexString(params.id[1])])]);
@@ -382,6 +390,7 @@ const makeHeaderChunks = (version: string): ReadonlyArray<Uint8Array> => [
 const writeClassicPdf = (
   objects: ReadonlyArray<IndirectObject>,
   options: WritePdfOptions,
+  encryptRef?: PdfRef,
 ): Uint8Array => {
   const chunks: Array<Uint8Array> = [];
   let cursor = 0;
@@ -437,6 +446,7 @@ const writeClassicPdf = (
     size,
     rootRef: options.rootRef,
     infoRef: options.infoRef,
+    encryptRef,
     id: options.id,
   });
 
@@ -689,10 +699,61 @@ const writeObjectStreamPdf = (
 export const writePdf = (
   objects: ReadonlyArray<IndirectObject>,
   options: WritePdfOptions,
-): Effect.Effect<Uint8Array, PdfCompressionError> =>
-  options.useObjectStreams
+): Effect.Effect<Uint8Array, PdfCompressionError | PdfEncryptedError> => {
+  if (options.encryption !== undefined) {
+    const encryptionOptions = options.encryption;
+    return Effect.gen(function* () {
+      const crypto = yield* getCrypto;
+      const resolvedId: readonly [Uint8Array, Uint8Array] =
+        options.id ?? (yield* crypto.randomBytes(16).pipe(Effect.map((id) => [id, id] as const)));
+      const secCtx = yield* Security.createSecurityContext(encryptionOptions, resolvedId[0]);
+
+      let maxObjectNumber = Math.max(
+        options.rootRef.objectNumber,
+        options.infoRef?.objectNumber ?? 0,
+      );
+      for (const item of objects) {
+        if (item.objectNumber > maxObjectNumber) {
+          maxObjectNumber = item.objectNumber;
+        }
+      }
+      const encryptObjNum = maxObjectNumber + 1;
+      const encryptRef = pdfRef(encryptObjNum, 0);
+
+      const encryptedObjects: Array<IndirectObject> = [];
+      for (const item of objects) {
+        const encryptedObj = yield* Security.encryptPdfObject(
+          secCtx,
+          item.objectNumber,
+          item.generation,
+          item.object,
+        );
+        encryptedObjects.push({
+          objectNumber: item.objectNumber,
+          generation: item.generation,
+          object: encryptedObj,
+        });
+      }
+      encryptedObjects.push({
+        objectNumber: encryptObjNum,
+        generation: 0,
+        object: secCtx.encryptDict,
+      });
+
+      return writeClassicPdf(
+        encryptedObjects,
+        {
+          ...options,
+          id: resolvedId,
+        },
+        encryptRef,
+      );
+    });
+  }
+  return options.useObjectStreams
     ? writeObjectStreamPdf(objects, options)
     : Effect.sync(() => writeClassicPdf(objects, options));
+};
 
 export const writeIncrementalUpdate = (
   basePdf: Uint8Array,

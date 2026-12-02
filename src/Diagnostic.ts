@@ -46,6 +46,13 @@ export class PdfLimitError extends Data.TaggedError("PdfLimitError")<{
   readonly max: number;
 }> {}
 
+export class PdfSignatureError extends Data.TaggedError("PdfSignatureError")<{
+  readonly message: string;
+  readonly fieldName?: string | undefined;
+  readonly reason?: string | undefined;
+  readonly cause?: unknown;
+}> {}
+
 export type PdfError =
   | PdfParseError
   | PdfEncryptedError
@@ -53,4 +60,5 @@ export type PdfError =
   | PdfFontError
   | PdfImageError
   | PdfFormError
-  | PdfLimitError;
+  | PdfLimitError
+  | PdfSignatureError;

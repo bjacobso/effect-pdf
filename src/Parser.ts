@@ -9,10 +9,12 @@ import { isDelimiter, isWhitespace, Lexer } from "./Lexer.js";
 import {
   isPdfArray,
   isPdfDict,
+  isPdfHexString,
   isPdfName,
   isPdfNumber,
   isPdfRef,
   isPdfStream,
+  isPdfString,
   pdfArray,
   pdfBool,
   pdfDict,
@@ -25,6 +27,7 @@ import {
   pdfString,
 } from "./Object.js";
 import type { PdfDict, PdfObject, PdfRef, PdfStream } from "./Object.js";
+import * as Security from "./Security.js";
 
 export interface ParseLimits {
   readonly maxBytes?: number | undefined;
@@ -62,6 +65,8 @@ export type StreamDecoder = (
 export interface ParseOptions {
   readonly limits?: ParseLimits | undefined;
   readonly decodeStream?: StreamDecoder | undefined;
+  readonly password?: string | undefined;
+  readonly ignoreEncryption?: boolean | undefined;
 }
 
 export type XrefEntry =
@@ -616,6 +621,24 @@ const mergeTrailerFallback = (newer: PdfDict, older: PdfDict): PdfDict => {
     }
   }
   return { _tag: "PdfDict", entries: merged };
+};
+
+const extractTrailerFileId = (trailer: PdfDict): Uint8Array => {
+  const idEntry = trailer.entries.get("ID");
+  if (idEntry !== undefined && isPdfArray(idEntry) && idEntry.items.length > 0) {
+    const first = idEntry.items[0];
+    if (first !== undefined && isPdfHexString(first)) {
+      return first.bytes;
+    }
+    if (first !== undefined && isPdfString(first)) {
+      const bytes = new Uint8Array(first.value.length);
+      for (let i = 0; i < first.value.length; i++) {
+        bytes[i] = first.value.charCodeAt(i) & 0xff;
+      }
+      return bytes;
+    }
+  }
+  return new Uint8Array(0);
 };
 
 export const parsePdf = (
@@ -1260,13 +1283,17 @@ export const parsePdf = (
       );
     }
 
-    // Encryption detection before resolving general objects/streams
+    // Encryption handling before resolving general objects/streams
     const encryptEntry = combinedTrailer.entries.get("Encrypt");
-    if (encryptEntry !== undefined) {
+    let securityCtx: Security.SecurityContext | undefined;
+    let encryptObjNum: number | undefined;
+
+    if (encryptEntry !== undefined && options?.ignoreEncryption !== true) {
       let encryptDict: PdfDict | undefined;
       if (isPdfDict(encryptEntry)) {
         encryptDict = encryptEntry;
       } else if (isPdfRef(encryptEntry)) {
+        encryptObjNum = encryptEntry.objectNumber;
         const encXref = xrefEntries.get(encryptEntry.objectNumber);
         if (encXref !== undefined && encXref.type === "in-use") {
           const encObj = yield* parseIndirectObjectAt(
@@ -1275,23 +1302,25 @@ export const parsePdf = (
           ).pipe(Effect.option);
           if (encObj._tag === "Some" && isPdfDict(encObj.value.object)) {
             encryptDict = encObj.value.object;
+            parsedObjects.set(encObj.value.objectNumber, encObj.value.object);
+            parsedGenerations.set(encObj.value.objectNumber, encObj.value.generation);
           }
         }
       }
 
-      const filterObj = encryptDict?.entries.get("Filter");
-      const versionObj = encryptDict?.entries.get("V");
-      const revisionObj = encryptDict?.entries.get("R");
+      if (encryptDict === undefined) {
+        return yield* Effect.fail(
+          new PdfEncryptedError({
+            message: "Encrypted PDF has an unresolvable /Encrypt dictionary",
+          }),
+        );
+      }
 
-      return yield* Effect.fail(
-        new PdfEncryptedError({
-          message: "Encrypted PDFs are not supported",
-          filter: filterObj !== undefined && isPdfName(filterObj) ? filterObj.value : undefined,
-          version:
-            versionObj !== undefined && isPdfNumber(versionObj) ? versionObj.value : undefined,
-          revision:
-            revisionObj !== undefined && isPdfNumber(revisionObj) ? revisionObj.value : undefined,
-        }),
+      const fileId = extractTrailerFileId(combinedTrailer);
+      securityCtx = yield* Security.authenticateEncryptDict(
+        encryptDict,
+        fileId,
+        options?.password ?? "",
       );
     }
 
@@ -1315,6 +1344,18 @@ export const parsePdf = (
           indexInStream: entry.indexInStream,
         });
         compressedByStream.set(entry.objectStreamNumber, list);
+      }
+    }
+
+    // Decrypt all non-/Encrypt indirect objects before unpacking ObjStm streams
+    if (securityCtx !== undefined) {
+      for (const [objNum, obj] of parsedObjects) {
+        if (encryptObjNum !== undefined && objNum === encryptObjNum) {
+          continue;
+        }
+        const gen = parsedGenerations.get(objNum) ?? 0;
+        const decrypted = yield* Security.decryptPdfObject(securityCtx, objNum, gen, obj);
+        parsedObjects.set(objNum, decrypted);
       }
     }
 

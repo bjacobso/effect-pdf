@@ -1,5 +1,7 @@
+export * as Asn1 from "./Asn1.js";
 export * as Codec from "./Codec.js";
 export * as Color from "./Color.js";
+export * as Crypto from "./Crypto.js";
 export * as Diagnostic from "./Diagnostic.js";
 export * as Document from "./Document.js";
 export { create, load, save } from "./Document.js";
@@ -13,7 +15,10 @@ export * as PdfObject from "./Object.js";
 export * as Page from "./Page.js";
 export * as Parser from "./Parser.js";
 export * as Schema from "./Schema.js";
+export * as Security from "./Security.js";
+export * as Signature from "./Signature.js";
 export * as StandardFonts from "./StandardFonts.js";
 export * as StreamAdapter from "./StreamAdapter.js";
 export { saveStream } from "./StreamAdapter.js";
 export * as Writer from "./Writer.js";
+export * as Xfa from "./Xfa.js";

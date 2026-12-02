@@ -27,6 +27,7 @@ import {
   type PdfRef,
 } from "./Object.js";
 import * as Parser from "./Parser.js";
+import type * as Security from "./Security.js";
 import * as Writer from "./Writer.js";
 
 export const TypeId: unique symbol = Symbol.for("effect-pdf/Document");
@@ -53,6 +54,8 @@ export interface CreateDocumentOptions {
 
 export interface LoadOptions {
   readonly limits?: Partial<Limits.PdfLimits> | undefined;
+  readonly password?: string | undefined;
+  readonly ignoreEncryption?: boolean | undefined;
 }
 
 export interface SaveOptions {
@@ -61,6 +64,7 @@ export interface SaveOptions {
   readonly version?: string | undefined;
   readonly compress?: Writer.CompressFn | undefined;
   readonly id?: readonly [Uint8Array, Uint8Array] | undefined;
+  readonly encryption?: Security.EncryptionOptions | undefined;
 }
 
 export const LETTER_PAGE: PdfPageSpec = { width: 612, height: 792 };
@@ -375,16 +379,19 @@ export const create = (options?: CreateDocumentOptions): Effect.Effect<PdfDocume
   });
 
 export const load = (
-  bytes: Uint8Array,
+  bytes: Uint8Array | ArrayBuffer,
   options?: LoadOptions,
 ): Effect.Effect<
   PdfDocument,
   PdfParseError | PdfEncryptedError | PdfCompressionError | PdfLimitError
 > =>
   Effect.gen(function* () {
+    const inputBytes = bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes;
     const limits = yield* Limits.getLimits(options?.limits);
-    const parsed = yield* Parser.parsePdf(bytes, {
+    const parsed = yield* Parser.parsePdf(inputBytes, {
       limits,
+      password: options?.password,
+      ignoreEncryption: options?.ignoreEncryption,
       decodeStream: (data, filters, decodeParms) =>
         Codec.decodeFilterChain(data, filters, decodeParms, {
           maxDecompressedBytes: limits.maxDecompressedBytes,
@@ -690,20 +697,32 @@ export const setMetadata: {
   });
 });
 
+export const removeUsageRights = (self: PdfDocument): PdfDocument => {
+  const catalog = getCatalog(self);
+  if (catalog === undefined || !catalog.entries.has("Perms")) {
+    return self;
+  }
+  const nextEntries = new Map(catalog.entries);
+  nextEntries.delete("Perms");
+  return setObject(self, self.catalogRef, pdfDict(nextEntries));
+};
+
 export const save: {
   (
     options?: SaveOptions,
-  ): (self: PdfDocument) => Effect.Effect<Uint8Array, PdfCompressionError | PdfLimitError>;
+  ): (
+    self: PdfDocument,
+  ) => Effect.Effect<Uint8Array, PdfCompressionError | PdfEncryptedError | PdfLimitError>;
   (
     self: PdfDocument,
     options?: SaveOptions,
-  ): Effect.Effect<Uint8Array, PdfCompressionError | PdfLimitError>;
+  ): Effect.Effect<Uint8Array, PdfCompressionError | PdfEncryptedError | PdfLimitError>;
 } = Fn.dual(
   (args) => isPdfDocument(args[0]),
   (
     self: PdfDocument,
     options?: SaveOptions,
-  ): Effect.Effect<Uint8Array, PdfCompressionError | PdfLimitError> =>
+  ): Effect.Effect<Uint8Array, PdfCompressionError | PdfEncryptedError | PdfLimitError> =>
     Effect.gen(function* () {
       const limits = yield* Limits.getLimits(
         options?.maxBytes !== undefined ? { maxBytes: options.maxBytes } : undefined,
@@ -725,6 +744,7 @@ export const save: {
         id: options?.id,
         useObjectStreams: options?.useObjectStreams,
         compress: options?.compress ?? (options?.useObjectStreams ? Codec.flateEncode : undefined),
+        encryption: options?.encryption,
       });
 
       yield* Limits.checkMaxBytes(bytes.byteLength, limits);

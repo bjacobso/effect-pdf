@@ -1,10 +1,11 @@
-import { Clock, Context, Data, Effect, Layer, Option } from "effect";
+import { Clock, Context, Effect, Layer, Option } from "effect";
 import * as Asn1 from "./Asn1.js";
 import {
   PdfCompressionError,
   PdfEncryptedError,
   PdfLimitError,
   PdfParseError,
+  PdfSignatureError,
 } from "./Diagnostic.js";
 import * as Limits from "./Limits.js";
 import {
@@ -38,12 +39,7 @@ export type SignatureDigestAlgorithm = "SHA-256" | "SHA-384" | "SHA-512";
 export type SignatureAlgorithm = "RSASSA-PKCS1-v1_5" | "ECDSA";
 export type SignatureSubFilter = "adbe.pkcs7.detached" | "ETSI.CAdES.detached";
 
-export class PdfSignatureError extends Data.TaggedError("PdfSignatureError")<{
-  readonly message: string;
-  readonly fieldName?: string | undefined;
-  readonly reason?: string | undefined;
-  readonly cause?: unknown;
-}> {}
+export { PdfSignatureError };
 
 export interface PdfSignerService {
   readonly sign: (payload: Uint8Array) => Effect.Effect<Uint8Array, PdfSignatureError>;

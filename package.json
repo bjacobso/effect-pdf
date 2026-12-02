@@ -102,6 +102,26 @@
       "types": "./dist/StreamAdapter.d.ts",
       "import": "./dist/StreamAdapter.js"
     },
+    "./Crypto": {
+      "types": "./dist/Crypto.d.ts",
+      "import": "./dist/Crypto.js"
+    },
+    "./Security": {
+      "types": "./dist/Security.d.ts",
+      "import": "./dist/Security.js"
+    },
+    "./Asn1": {
+      "types": "./dist/Asn1.d.ts",
+      "import": "./dist/Asn1.js"
+    },
+    "./Signature": {
+      "types": "./dist/Signature.d.ts",
+      "import": "./dist/Signature.js"
+    },
+    "./Xfa": {
+      "types": "./dist/Xfa.d.ts",
+      "import": "./dist/Xfa.js"
+    },
     "./node": {
       "types": "./dist/node.d.ts",
       "import": "./dist/node.js"

@@ -11,7 +11,12 @@ import {
   Stream,
 } from "effect";
 import * as Codec from "./Codec.js";
-import { PdfCompressionError, PdfLimitError, PdfParseError } from "./Diagnostic.js";
+import {
+  PdfCompressionError,
+  PdfEncryptedError,
+  PdfLimitError,
+  PdfParseError,
+} from "./Diagnostic.js";
 import * as Document from "./Document.js";
 import * as Limits from "./Limits.js";
 import {
@@ -303,7 +308,7 @@ const saveObjectStreamMode = (
   options: SaveStreamOptions | undefined,
   limits: Limits.PdfLimits,
   chunkSize: number,
-): Stream.Stream<Uint8Array, PdfCompressionError | PdfLimitError> =>
+): Stream.Stream<Uint8Array, PdfCompressionError | PdfEncryptedError | PdfLimitError> =>
   Stream.unwrap(
     Effect.gen(function* () {
       const indirectObjects = collectIndirectObjects(doc);
@@ -323,17 +328,19 @@ const saveObjectStreamMode = (
 export const saveStream: {
   (
     options?: SaveStreamOptions,
-  ): (self: Document.PdfDocument) => Stream.Stream<Uint8Array, PdfCompressionError | PdfLimitError>;
+  ): (
+    self: Document.PdfDocument,
+  ) => Stream.Stream<Uint8Array, PdfCompressionError | PdfEncryptedError | PdfLimitError>;
   (
     self: Document.PdfDocument,
     options?: SaveStreamOptions,
-  ): Stream.Stream<Uint8Array, PdfCompressionError | PdfLimitError>;
+  ): Stream.Stream<Uint8Array, PdfCompressionError | PdfEncryptedError | PdfLimitError>;
 } = Fn.dual(
   (args) => Document.isPdfDocument(args[0]),
   (
     self: Document.PdfDocument,
     options?: SaveStreamOptions,
-  ): Stream.Stream<Uint8Array, PdfCompressionError | PdfLimitError> =>
+  ): Stream.Stream<Uint8Array, PdfCompressionError | PdfEncryptedError | PdfLimitError> =>
     Stream.unwrap(
       Effect.map(
         Limits.getLimits(

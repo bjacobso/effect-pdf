@@ -1,7 +1,21 @@
+import * as nodeCrypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import { Readable } from "node:stream";
-import { Cause, Chunk, Data, Effect, Exit, Fiber, Option, Runtime, Scope, Stream } from "effect";
-import { PdfParseError } from "./Diagnostic.js";
+import {
+  Cause,
+  Chunk,
+  Data,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Option,
+  Runtime,
+  Scope,
+  Stream,
+} from "effect";
+import { PdfCrypto, type PdfCryptoService } from "./Crypto.js";
+import { PdfEncryptedError, PdfParseError } from "./Diagnostic.js";
 import type * as Document from "./Document.js";
 import { saveStream, type SaveStreamOptions } from "./StreamAdapter.js";
 
@@ -281,3 +295,213 @@ export const saveToNodeReadable = (
     saveStream(doc, options),
     options?.chunkSize !== undefined ? { highWaterMark: options.chunkSize } : undefined,
   );
+
+// ---------------------------------------------------------------------------
+// NodeCryptoLive (node:crypto backed PdfCrypto layer with pure-TS RC4)
+// ---------------------------------------------------------------------------
+
+const nodeCryptoError = (message: string, cause?: unknown): PdfEncryptedError =>
+  new PdfEncryptedError({
+    message:
+      cause !== undefined
+        ? `${message}: ${cause instanceof Error ? cause.message : String(cause)}`
+        : message,
+  });
+
+const toUint8Array = (buf: Buffer): Uint8Array =>
+  new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+
+const nodeHash = (
+  algorithm: "sha256" | "sha384" | "sha512" | "md5",
+  data: Uint8Array,
+): Effect.Effect<Uint8Array, PdfEncryptedError> =>
+  Effect.try({
+    try: () => toUint8Array(nodeCrypto.createHash(algorithm).update(data).digest()),
+    catch: (cause) => nodeCryptoError(`Node ${algorithm} digest failed`, cause),
+  });
+
+// Pure-TS RC4 fallback since OpenSSL 3 drops RC4 by default
+const nodeRc4Sync = (key: Uint8Array, data: Uint8Array): Uint8Array => {
+  const s = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    s[i] = i;
+  }
+  const keyLen = key.byteLength;
+  let j = 0;
+  for (let i = 0; i < 256; i++) {
+    j = (j + s[i]! + key[i % keyLen]!) & 0xff;
+    const tmp = s[i]!;
+    s[i] = s[j]!;
+    s[j] = tmp;
+  }
+  const out = new Uint8Array(data.byteLength);
+  let i = 0;
+  j = 0;
+  for (let k = 0; k < data.byteLength; k++) {
+    i = (i + 1) & 0xff;
+    j = (j + s[i]!) & 0xff;
+    const tmp = s[i]!;
+    s[i] = s[j]!;
+    s[j] = tmp;
+    out[k] = data[k]! ^ s[(s[i]! + s[j]!) & 0xff]!;
+  }
+  return out;
+};
+
+const aesAlgorithmName = (
+  keyLength: number,
+  mode: "cbc" | "ecb",
+):
+  | "aes-128-cbc"
+  | "aes-192-cbc"
+  | "aes-256-cbc"
+  | "aes-128-ecb"
+  | "aes-192-ecb"
+  | "aes-256-ecb"
+  | undefined => {
+  if (keyLength === 16) return mode === "cbc" ? "aes-128-cbc" : "aes-128-ecb";
+  if (keyLength === 24) return mode === "cbc" ? "aes-192-cbc" : "aes-192-ecb";
+  if (keyLength === 32) return mode === "cbc" ? "aes-256-cbc" : "aes-256-ecb";
+  return undefined;
+};
+
+const nodeAesCbcEncrypt = (
+  key: Uint8Array,
+  iv: Uint8Array,
+  data: Uint8Array,
+  padding = true,
+): Effect.Effect<Uint8Array, PdfEncryptedError> => {
+  const alg = aesAlgorithmName(key.byteLength, "cbc");
+  if (alg === undefined) {
+    return Effect.fail(
+      nodeCryptoError(
+        `Invalid AES key length: expected 16, 24, or 32 bytes, got ${key.byteLength}`,
+      ),
+    );
+  }
+  if (iv.byteLength !== 16) {
+    return Effect.fail(
+      nodeCryptoError(`Invalid AES IV length: expected 16 bytes, got ${iv.byteLength}`),
+    );
+  }
+  if (!padding) {
+    if (data.byteLength % 16 !== 0) {
+      return Effect.fail(
+        nodeCryptoError(
+          `Unpadded AES-CBC input length must be a multiple of 16, got ${data.byteLength}`,
+        ),
+      );
+    }
+    if (data.byteLength === 0) {
+      return Effect.succeed(new Uint8Array(0));
+    }
+  }
+  return Effect.try({
+    try: () => {
+      const cipher = nodeCrypto.createCipheriv(alg, key, iv);
+      cipher.setAutoPadding(padding);
+      return toUint8Array(Buffer.concat([cipher.update(data), cipher.final()]));
+    },
+    catch: (cause) => nodeCryptoError("Node AES-CBC encryption failed", cause),
+  });
+};
+
+const nodeAesCbcDecrypt = (
+  key: Uint8Array,
+  iv: Uint8Array,
+  data: Uint8Array,
+  padding = true,
+): Effect.Effect<Uint8Array, PdfEncryptedError> => {
+  const alg = aesAlgorithmName(key.byteLength, "cbc");
+  if (alg === undefined) {
+    return Effect.fail(
+      nodeCryptoError(
+        `Invalid AES key length: expected 16, 24, or 32 bytes, got ${key.byteLength}`,
+      ),
+    );
+  }
+  if (iv.byteLength !== 16) {
+    return Effect.fail(
+      nodeCryptoError(`Invalid AES IV length: expected 16 bytes, got ${iv.byteLength}`),
+    );
+  }
+  if (data.byteLength % 16 !== 0) {
+    return Effect.fail(
+      nodeCryptoError(`AES-CBC ciphertext length must be a multiple of 16, got ${data.byteLength}`),
+    );
+  }
+  if (data.byteLength === 0) {
+    if (padding) {
+      return Effect.fail(nodeCryptoError("Padded AES-CBC ciphertext cannot be empty"));
+    }
+    return Effect.succeed(new Uint8Array(0));
+  }
+  return Effect.try({
+    try: () => {
+      const decipher = nodeCrypto.createDecipheriv(alg, key, iv);
+      decipher.setAutoPadding(padding);
+      return toUint8Array(Buffer.concat([decipher.update(data), decipher.final()]));
+    },
+    catch: (cause) => nodeCryptoError("Node AES-CBC decryption failed", cause),
+  });
+};
+
+const nodeAesEcbEncrypt = (
+  key: Uint8Array,
+  data: Uint8Array,
+): Effect.Effect<Uint8Array, PdfEncryptedError> => {
+  const alg = aesAlgorithmName(key.byteLength, "ecb");
+  if (alg === undefined) {
+    return Effect.fail(
+      nodeCryptoError(
+        `Invalid AES key length: expected 16, 24, or 32 bytes, got ${key.byteLength}`,
+      ),
+    );
+  }
+  if (data.byteLength % 16 !== 0) {
+    return Effect.fail(
+      nodeCryptoError(`AES-ECB input length must be a multiple of 16, got ${data.byteLength}`),
+    );
+  }
+  if (data.byteLength === 0) {
+    return Effect.succeed(new Uint8Array(0));
+  }
+  return Effect.try({
+    try: () => {
+      const cipher = nodeCrypto.createCipheriv(alg, key, null);
+      cipher.setAutoPadding(false);
+      return toUint8Array(Buffer.concat([cipher.update(data), cipher.final()]));
+    },
+    catch: (cause) => nodeCryptoError("Node AES-ECB encryption failed", cause),
+  });
+};
+
+const nodeRandomBytes = (length: number): Effect.Effect<Uint8Array, PdfEncryptedError> => {
+  if (!Number.isInteger(length) || length < 0) {
+    return Effect.fail(nodeCryptoError(`Invalid randomBytes length: ${length}`));
+  }
+  if (length === 0) {
+    return Effect.succeed(new Uint8Array(0));
+  }
+  return Effect.try({
+    try: () => toUint8Array(nodeCrypto.randomBytes(length)),
+    catch: (cause) => nodeCryptoError("Node randomBytes failed", cause),
+  });
+};
+
+export const nodeCryptoService: PdfCryptoService = {
+  sha256: (data) => nodeHash("sha256", data),
+  sha384: (data) => nodeHash("sha384", data),
+  sha512: (data) => nodeHash("sha512", data),
+  md5: (data) => nodeHash("md5", data),
+  rc4: (key, data) =>
+    key.byteLength === 0
+      ? Effect.fail(nodeCryptoError("RC4 key must not be empty"))
+      : Effect.sync(() => nodeRc4Sync(key, data)),
+  aesCbcEncrypt: nodeAesCbcEncrypt,
+  aesCbcDecrypt: nodeAesCbcDecrypt,
+  aesEcbEncrypt: nodeAesEcbEncrypt,
+  randomBytes: nodeRandomBytes,
+};
+
+export const NodeCryptoLive: Layer.Layer<PdfCrypto> = Layer.succeed(PdfCrypto, nodeCryptoService);
