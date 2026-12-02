@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { Effect } from "effect";
-import * as esbuild from "esbuild";
 import { PDFDict, PDFDocument, PDFName } from "pdf-lib";
+import { rolldown } from "rolldown";
 import { describe, expect, it } from "vitest";
 import * as Color from "../src/Color.js";
 import * as Document from "../src/Document.js";
@@ -473,22 +473,28 @@ describe("Draw.applyToPage and pdf-lib verification", () => {
 
 describe("browser safety for Color and Draw", () => {
   it("bundles src/Color.ts and src/Draw.ts for browser with zero Node built-ins", async () => {
-    const result = await esbuild.build({
-      entryPoints: [path.resolve("src/Color.ts"), path.resolve("src/Draw.ts")],
-      bundle: true,
+    const warnings: Array<string> = [];
+    const bundle = await rolldown({
+      input: [path.resolve("src/Color.ts"), path.resolve("src/Draw.ts")],
       platform: "browser",
-      format: "esm",
-      outdir: "out",
-      write: false,
-      metafile: true,
+      external: ["effect"],
+      onwarn: (warning) => {
+        warnings.push(warning.message);
+      },
     });
-
-    expect(result.errors).toEqual([]);
-    expect(result.outputFiles.length).toBe(2);
-    const inputs = Object.keys(result.metafile.inputs);
-    expect(inputs.some((input) => input.startsWith("node:"))).toBe(false);
-    for (const file of result.outputFiles) {
-      expect(file.text).not.toMatch(/node:(fs|path|os|crypto|stream|zlib|buffer)/);
+    try {
+      const { output } = await bundle.generate({ format: "esm" });
+      expect(warnings).toEqual([]);
+      const chunks = output.filter((item) => item.type === "chunk");
+      expect(chunks.filter((chunk) => chunk.isEntry)).toHaveLength(2);
+      for (const chunk of chunks) {
+        expect(chunk.moduleIds.some((input) => input.startsWith("node:"))).toBe(false);
+        expect(chunk.imports.some((imp) => imp.startsWith("node:"))).toBe(false);
+        expect(chunk.code).not.toMatch(/node:(fs|path|os|crypto|stream|zlib|buffer)/);
+        expect(chunk.code).not.toMatch(/\bBuffer\./);
+      }
+    } finally {
+      await bundle.close();
     }
   });
 });

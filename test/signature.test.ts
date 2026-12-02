@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { Clock, Effect, Layer } from "effect";
-import * as esbuild from "esbuild";
 import { PDFDocument } from "pdf-lib";
+import { rolldown } from "rolldown";
 import { describe, expect, it } from "vitest";
 import * as Asn1 from "../src/Asn1.js";
 import * as Document from "../src/Document.js";
@@ -579,27 +579,34 @@ describe("PDF digital signatures (signPdf & verifySignatures)", () => {
 
   it("bundles src/Asn1.ts and src/Signature.ts for browser with zero Node built-ins", async () => {
     for (const relPath of ["src/Asn1.ts", "src/Signature.ts"]) {
-      const result = await esbuild.build({
-        entryPoints: [path.resolve(relPath)],
-        bundle: true,
+      const warnings: Array<string> = [];
+      const bundle = await rolldown({
+        input: path.resolve(relPath),
         platform: "browser",
-        format: "esm",
-        write: false,
-        metafile: true,
+        external: ["effect"],
+        onwarn: (warning) => {
+          warnings.push(warning.message);
+        },
       });
+      try {
+        const { output } = await bundle.generate({ format: "esm" });
+        expect(warnings, `rolldown warnings for ${relPath}`).toEqual([]);
+        const chunks = output.filter((item) => item.type === "chunk");
+        expect(chunks).toHaveLength(1);
 
-      expect(result.errors, `esbuild errors for ${relPath}`).toEqual([]);
-      expect(result.warnings, `esbuild warnings for ${relPath}`).toEqual([]);
-      expect(result.outputFiles).toHaveLength(1);
+        const chunk = chunks[0]!;
+        const nodeInputs = chunk.moduleIds.filter((input) => input.startsWith("node:"));
+        expect(nodeInputs, `Node built-in inputs for ${relPath}`).toEqual([]);
+        const nodeImports = chunk.imports.filter((imp) => imp.startsWith("node:"));
+        expect(nodeImports, `Node built-in imports for ${relPath}`).toEqual([]);
 
-      const inputs = Object.keys(result.metafile.inputs);
-      const nodeInputs = inputs.filter((input) => input.startsWith("node:"));
-      expect(nodeInputs, `Node built-in inputs for ${relPath}`).toEqual([]);
-
-      const outputText = result.outputFiles[0]?.text ?? "";
-      expect(outputText, `Node built-in reference in bundle for ${relPath}`).not.toMatch(
-        NODE_BUILTIN_PATTERN,
-      );
+        expect(chunk.code, `Node built-in reference in bundle for ${relPath}`).not.toMatch(
+          NODE_BUILTIN_PATTERN,
+        );
+        expect(chunk.code, `Buffer usage in bundle for ${relPath}`).not.toMatch(/\bBuffer\./);
+      } finally {
+        await bundle.close();
+      }
     }
   });
 });

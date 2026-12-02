@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { Effect } from "effect";
-import * as esbuild from "esbuild";
 import { PDFDocument } from "pdf-lib";
+import { rolldown } from "rolldown";
 import { describe, expect, it } from "vitest";
 import { PdfCompressionError } from "../src/Diagnostic.js";
 import {
@@ -496,20 +496,28 @@ describe("writeIncrementalUpdate", () => {
 
 describe("Writer browser bundle", () => {
   it("bundles src/Writer.ts for browser with zero Node built-ins or Buffer", async () => {
-    const result = await esbuild.build({
-      entryPoints: [path.resolve("src/Writer.ts")],
-      bundle: true,
+    const warnings: Array<string> = [];
+    const bundle = await rolldown({
+      input: path.resolve("src/Writer.ts"),
       platform: "browser",
-      format: "esm",
-      write: false,
-      metafile: true,
+      external: ["effect"],
+      onwarn: (warning) => {
+        warnings.push(warning.message);
+      },
     });
+    try {
+      const { output } = await bundle.generate({ format: "esm" });
+      expect(warnings).toEqual([]);
+      const chunks = output.filter((item) => item.type === "chunk");
+      expect(chunks).toHaveLength(1);
 
-    expect(result.errors).toEqual([]);
-    const inputs = Object.keys(result.metafile.inputs);
-    expect(inputs.some((input) => input.startsWith("node:"))).toBe(false);
-    const code = result.outputFiles[0]?.text ?? "";
-    expect(code).not.toMatch(/node:(fs|path|os|crypto|stream|zlib|buffer)/);
-    expect(code).not.toMatch(/\bBuffer\b/);
+      const chunk = chunks[0]!;
+      expect(chunk.moduleIds.some((input) => input.startsWith("node:"))).toBe(false);
+      expect(chunk.imports.some((imp) => imp.startsWith("node:"))).toBe(false);
+      expect(chunk.code).not.toMatch(/node:(fs|path|os|crypto|stream|zlib|buffer)/);
+      expect(chunk.code).not.toMatch(/\bBuffer\b/);
+    } finally {
+      await bundle.close();
+    }
   });
 });

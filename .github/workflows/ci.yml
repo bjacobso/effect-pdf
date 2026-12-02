@@ -51,3 +51,5 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build and test
         run: pnpm test
+      - name: Benchmark check
+        run: pnpm benchmark:check

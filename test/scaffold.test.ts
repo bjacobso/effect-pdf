@@ -2,8 +2,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Effect } from "effect";
-import * as esbuild from "esbuild";
 import { PDFDocument } from "pdf-lib";
+import { rolldown } from "rolldown";
 import { describe, expect, it } from "vitest";
 import { create, Diagnostic, Document, PdfObject, save } from "../src/index.js";
 import { readPdfFile, writePdfFile } from "../src/node.js";
@@ -173,19 +173,28 @@ describe("node helpers", () => {
 
 describe("browser bundle", () => {
   it("bundles src/index.ts for the browser with zero Node built-ins", async () => {
-    const result = await esbuild.build({
-      entryPoints: [path.resolve("src/index.ts")],
-      bundle: true,
+    const warnings: Array<string> = [];
+    const bundle = await rolldown({
+      input: path.resolve("src/index.ts"),
       platform: "browser",
-      format: "esm",
-      write: false,
-      metafile: true,
+      external: ["effect"],
+      onwarn: (warning) => {
+        warnings.push(warning.message);
+      },
     });
+    try {
+      const { output } = await bundle.generate({ format: "esm" });
+      expect(warnings).toEqual([]);
+      const chunks = output.filter((item) => item.type === "chunk");
+      expect(chunks).toHaveLength(1);
 
-    expect(result.errors).toEqual([]);
-    expect(result.outputFiles.length).toBe(1);
-    const inputs = Object.keys(result.metafile.inputs);
-    expect(inputs.some((input) => input.startsWith("node:"))).toBe(false);
-    expect(result.outputFiles[0]?.text).not.toMatch(/node:(fs|path|os|crypto|stream|zlib|buffer)/);
+      const chunk = chunks[0]!;
+      expect(chunk.moduleIds.some((input) => input.startsWith("node:"))).toBe(false);
+      expect(chunk.imports.some((imp) => imp.startsWith("node:"))).toBe(false);
+      expect(chunk.code).not.toMatch(/node:(fs|path|os|crypto|stream|zlib|buffer)/);
+      expect(chunk.code).not.toMatch(/\bBuffer\./);
+    } finally {
+      await bundle.close();
+    }
   });
 });

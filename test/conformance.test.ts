@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { Effect } from "effect";
-import * as esbuild from "esbuild";
 import { PDFDict, PDFDocument, PDFName, PDFRef, PDFStream, StandardFonts, rgb } from "pdf-lib";
+import { rolldown } from "rolldown";
 import { describe, expect, it } from "vitest";
 import {
   Codec,
@@ -358,47 +358,61 @@ describe("Wave 1 Conformance Suite", () => {
 
   describe("browser bundle conformance", () => {
     it("bundles src/index.ts (including Wave 2 & Wave 3 modules) with zero Node built-ins or Buffer references in effect-pdf", async () => {
-      const result = await esbuild.build({
-        entryPoints: [path.resolve("src/index.ts")],
-        bundle: true,
+      const warnings: Array<string> = [];
+      const bundle = await rolldown({
+        input: path.resolve("src/index.ts"),
         platform: "browser",
-        format: "esm",
-        write: false,
-        metafile: true,
+        onwarn: (warning) => {
+          warnings.push(warning.message);
+        },
       });
-
-      expect(result.errors).toEqual([]);
-      expect(result.outputFiles.length).toBe(1);
-      const inputs = Object.keys(result.metafile.inputs);
-      expect(inputs.some((input) => input.startsWith("node:"))).toBe(false);
-      for (const mod of [
-        "src/Page.ts",
-        "src/Color.ts",
-        "src/Draw.ts",
-        "src/StandardFonts.ts",
-        "src/Font.ts",
-        "src/Image.ts",
-        "src/Form.ts",
-        "src/Schema.ts",
-        "src/StreamAdapter.ts",
-      ]) {
-        expect(inputs.some((input) => input.endsWith(mod))).toBe(true);
+      try {
+        const { output } = await bundle.generate({ format: "esm" });
+        expect(warnings).toEqual([]);
+        const chunks = output.filter((item) => item.type === "chunk");
+        expect(chunks).toHaveLength(1);
+        const chunk = chunks[0]!;
+        const inputs = chunk.moduleIds;
+        expect(inputs.some((input) => input.startsWith("node:"))).toBe(false);
+        expect(chunk.imports.some((imp) => imp.startsWith("node:"))).toBe(false);
+        for (const mod of [
+          "src/Page.ts",
+          "src/Color.ts",
+          "src/Draw.ts",
+          "src/StandardFonts.ts",
+          "src/Font.ts",
+          "src/Image.ts",
+          "src/Form.ts",
+          "src/Schema.ts",
+          "src/StreamAdapter.ts",
+        ]) {
+          expect(inputs.some((input) => input.endsWith(mod))).toBe(true);
+        }
+        expect(chunk.code).not.toMatch(/node:(fs|path|os|crypto|stream|zlib|buffer)/);
+      } finally {
+        await bundle.close();
       }
-      const code = result.outputFiles[0]?.text ?? "";
-      expect(code).not.toMatch(/node:(fs|path|os|crypto|stream|zlib|buffer)/);
 
       // Verify effect-pdf's own bundled code has zero Buffer references
-      const ownCodeResult = await esbuild.build({
-        entryPoints: [path.resolve("src/index.ts")],
-        bundle: true,
+      const ownWarnings: Array<string> = [];
+      const ownBundle = await rolldown({
+        input: path.resolve("src/index.ts"),
         external: ["effect"],
         platform: "browser",
-        format: "esm",
-        write: false,
+        onwarn: (warning) => {
+          ownWarnings.push(warning.message);
+        },
       });
-      expect(ownCodeResult.errors).toEqual([]);
-      const ownCode = ownCodeResult.outputFiles[0]?.text ?? "";
-      expect(ownCode).not.toMatch(/\bBuffer\./);
+      try {
+        const { output } = await ownBundle.generate({ format: "esm" });
+        expect(ownWarnings).toEqual([]);
+        const chunks = output.filter((item) => item.type === "chunk");
+        expect(chunks).toHaveLength(1);
+        const ownCode = chunks[0]!.code;
+        expect(ownCode).not.toMatch(/\bBuffer\./);
+      } finally {
+        await ownBundle.close();
+      }
     });
   });
 });

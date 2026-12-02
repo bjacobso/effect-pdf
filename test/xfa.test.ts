@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { Effect, Exit } from "effect";
-import * as esbuild from "esbuild";
+import { rolldown } from "rolldown";
 import { describe, expect, it } from "vitest";
 import * as Codec from "../src/Codec.js";
 import * as Document from "../src/Document.js";
@@ -452,26 +452,33 @@ describe("Xfa", () => {
   });
 
   describe("browser compatibility", () => {
-    it("bundles src/Xfa.ts with esbuild (platform: browser) with zero Node built-ins", async () => {
-      const result = await esbuild.build({
-        entryPoints: [path.resolve("src/Xfa.ts")],
-        bundle: true,
+    it("bundles src/Xfa.ts with rolldown (platform: browser) with zero Node built-ins", async () => {
+      const warnings: Array<string> = [];
+      const bundle = await rolldown({
+        input: path.resolve("src/Xfa.ts"),
         platform: "browser",
-        format: "esm",
-        write: false,
-        metafile: true,
+        external: ["effect"],
+        onwarn: (warning) => {
+          warnings.push(warning.message);
+        },
       });
+      try {
+        const { output } = await bundle.generate({ format: "esm" });
+        expect(warnings).toEqual([]);
+        const chunks = output.filter((item) => item.type === "chunk");
+        expect(chunks).toHaveLength(1);
 
-      expect(result.errors).toEqual([]);
-      expect(result.warnings).toEqual([]);
-      expect(result.outputFiles).toHaveLength(1);
+        const chunk = chunks[0]!;
+        const nodeInputs = chunk.moduleIds.filter((input) => input.startsWith("node:"));
+        expect(nodeInputs).toEqual([]);
+        const nodeImports = chunk.imports.filter((imp) => imp.startsWith("node:"));
+        expect(nodeImports).toEqual([]);
 
-      const inputs = Object.keys(result.metafile.inputs);
-      const nodeInputs = inputs.filter((input) => input.startsWith("node:"));
-      expect(nodeInputs).toEqual([]);
-
-      const outputText = result.outputFiles[0]?.text ?? "";
-      expect(outputText).not.toMatch(NODE_BUILTIN_PATTERN);
+        expect(chunk.code).not.toMatch(NODE_BUILTIN_PATTERN);
+        expect(chunk.code).not.toMatch(/\bBuffer\./);
+      } finally {
+        await bundle.close();
+      }
     });
   });
 });

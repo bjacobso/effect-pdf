@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { Effect } from "effect";
-import * as esbuild from "esbuild";
+import { rolldown } from "rolldown";
 import { describe, expect, it } from "vitest";
 import {
   applyPredictor,
@@ -498,17 +498,28 @@ describe("decodeFilter and decodeFilterChain", () => {
 
 describe("browser bundle safety", () => {
   it("bundles src/Codec.ts for browser with zero Node built-ins", async () => {
-    const result = await esbuild.build({
-      entryPoints: [path.resolve("src/Codec.ts")],
-      bundle: true,
+    const warnings: Array<string> = [];
+    const bundle = await rolldown({
+      input: path.resolve("src/Codec.ts"),
       platform: "browser",
-      format: "esm",
-      write: false,
-      metafile: true,
+      external: ["effect"],
+      onwarn: (warning) => {
+        warnings.push(warning.message);
+      },
     });
-    expect(result.errors).toEqual([]);
-    const inputs = Object.keys(result.metafile.inputs);
-    expect(inputs.some((i) => i.startsWith("node:"))).toBe(false);
-    expect(result.outputFiles[0]?.text).not.toMatch(/node:(fs|path|os|crypto|stream|zlib|buffer)/);
+    try {
+      const { output } = await bundle.generate({ format: "esm" });
+      expect(warnings).toEqual([]);
+      const chunks = output.filter((item) => item.type === "chunk");
+      expect(chunks).toHaveLength(1);
+
+      const chunk = chunks[0]!;
+      expect(chunk.moduleIds.some((i) => i.startsWith("node:"))).toBe(false);
+      expect(chunk.imports.some((i) => i.startsWith("node:"))).toBe(false);
+      expect(chunk.code).not.toMatch(/node:(fs|path|os|crypto|stream|zlib|buffer)/);
+      expect(chunk.code).not.toMatch(/\bBuffer\./);
+    } finally {
+      await bundle.close();
+    }
   });
 });

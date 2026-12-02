@@ -1,8 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Effect } from "effect";
-import * as esbuild from "esbuild";
 import { PDFDocument } from "pdf-lib";
+import { rolldown } from "rolldown";
 import { describe, expect, it } from "vitest";
 import { Color, Document, Draw, Font, Page } from "../src/index.js";
 
@@ -52,38 +52,50 @@ describe("release checks", () => {
     }
   });
 
-  it("bundles every browser-safe public entrypoint with esbuild (platform: browser) with zero Node built-ins or warnings", async () => {
+  it("bundles every browser-safe public entrypoint with rolldown (platform: browser) with zero Node built-ins or warnings", async () => {
     const pkg = await readPackageJson();
     const browserExports = Object.entries(pkg.exports).filter(
       ([subpath]) => subpath !== "./node" && subpath !== "./package.json",
     );
     expect(browserExports.length).toBeGreaterThan(0);
 
+    const browserSubpaths = browserExports.map(([subpath]) => subpath);
+    for (const required of ["./Crypto", "./Security", "./Asn1", "./Signature", "./Xfa"]) {
+      expect(browserSubpaths, `missing browser-safe export ${required}`).toContain(required);
+    }
+
     for (const [subpath, target] of browserExports) {
       const entry = target as ExportEntry;
       const entryFile = path.resolve(entry.import!);
 
-      const result = await esbuild.build({
-        entryPoints: [entryFile],
-        bundle: true,
+      const warnings: Array<string> = [];
+      const bundle = await rolldown({
+        input: entryFile,
         platform: "browser",
-        format: "esm",
-        write: false,
-        metafile: true,
+        external: ["effect"],
+        onwarn: (warning) => {
+          warnings.push(warning.message);
+        },
       });
+      try {
+        const { output } = await bundle.generate({ format: "esm" });
+        expect(warnings, `rolldown warnings for ${subpath}`).toEqual([]);
+        const chunks = output.filter((item) => item.type === "chunk");
+        expect(chunks).toHaveLength(1);
 
-      expect(result.errors, `esbuild errors for ${subpath}`).toEqual([]);
-      expect(result.warnings, `esbuild warnings for ${subpath}`).toEqual([]);
-      expect(result.outputFiles).toHaveLength(1);
+        const chunk = chunks[0]!;
+        const nodeModuleIds = chunk.moduleIds.filter((id) => id.startsWith("node:"));
+        expect(nodeModuleIds, `Node built-in inputs for ${subpath}`).toEqual([]);
+        const nodeImports = chunk.imports.filter((imp) => imp.startsWith("node:"));
+        expect(nodeImports, `Node built-in imports for ${subpath}`).toEqual([]);
 
-      const inputs = Object.keys(result.metafile.inputs);
-      const nodeInputs = inputs.filter((input) => input.startsWith("node:"));
-      expect(nodeInputs, `Node built-in inputs for ${subpath}`).toEqual([]);
-
-      const outputText = result.outputFiles[0]?.text ?? "";
-      expect(outputText, `Node built-in reference in bundle for ${subpath}`).not.toMatch(
-        NODE_BUILTIN_PATTERN,
-      );
+        expect(chunk.code, `Node built-in reference in bundle for ${subpath}`).not.toMatch(
+          NODE_BUILTIN_PATTERN,
+        );
+        expect(chunk.code, `Buffer usage in bundle for ${subpath}`).not.toMatch(/\bBuffer\./);
+      } finally {
+        await bundle.close();
+      }
     }
   });
 
