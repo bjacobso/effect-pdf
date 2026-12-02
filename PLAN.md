@@ -20,11 +20,11 @@
   - Classic xref table and xref stream (`XRefStm`) resolution, linearized PDFs, and incremental updates.
   - `Document.load(bytes)` + differential conformance suite against `pdf-lib`.
 
-- [ ] **M3 — Pages, Content Streams & Vector Graphics**
+- [x] **M3 — Pages, Content Streams & Vector Graphics**
   - Page tree traversal, `addPage`, `insertPage`, `removePage`, `copyPages`, `merge`, rotation, MediaBox/CropBox.
   - Typed content-stream builder (graphics state, paths, fills, strokes, transforms, RGB/CMYK/Gray colors).
 
-- [ ] **M4 — Fonts (`FontProvider`) & Images**
+- [x] **M4 — Fonts (`FontProvider`) & Images**
   - `FontProvider` Effect service with built-in Standard 14 fonts and custom TTF/OTF embedding + subsetting.
   - Text layout helpers (measurement, wrapping, encoding).
   - JPEG and PNG (with alpha `SMask`) image embedding.

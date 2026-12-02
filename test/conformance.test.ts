@@ -1,9 +1,23 @@
 import * as path from "node:path";
 import { Effect } from "effect";
 import * as esbuild from "esbuild";
-import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
+import { PDFDict, PDFDocument, PDFName, PDFRef, PDFStream, StandardFonts, rgb } from "pdf-lib";
 import { describe, expect, it } from "vitest";
-import { Codec, create, Document, Limits, load, PdfObject, save, Writer } from "../src/index.js";
+import {
+  Codec,
+  Color,
+  create,
+  Document,
+  Draw,
+  Font,
+  Image,
+  Limits,
+  load,
+  Page,
+  PdfObject,
+  save,
+  Writer,
+} from "../src/index.js";
 
 describe("Wave 1 Conformance Suite", () => {
   describe("effect-pdf -> pdf-lib -> effect-pdf -> pdf-lib round-trips", () => {
@@ -343,7 +357,7 @@ describe("Wave 1 Conformance Suite", () => {
   });
 
   describe("browser bundle conformance", () => {
-    it("bundles src/index.ts with zero Node built-ins or Buffer references", async () => {
+    it("bundles src/index.ts (including Wave 2 modules) with zero Node built-ins or Buffer references", async () => {
       const result = await esbuild.build({
         entryPoints: [path.resolve("src/index.ts")],
         bundle: true,
@@ -357,9 +371,391 @@ describe("Wave 1 Conformance Suite", () => {
       expect(result.outputFiles.length).toBe(1);
       const inputs = Object.keys(result.metafile.inputs);
       expect(inputs.some((input) => input.startsWith("node:"))).toBe(false);
+      for (const mod of [
+        "src/Page.ts",
+        "src/Color.ts",
+        "src/Draw.ts",
+        "src/StandardFonts.ts",
+        "src/Font.ts",
+        "src/Image.ts",
+      ]) {
+        expect(inputs.some((input) => input.endsWith(mod))).toBe(true);
+      }
       const code = result.outputFiles[0]?.text ?? "";
       expect(code).not.toMatch(/node:(fs|path|os|crypto|stream|zlib|buffer)/);
       expect(code).not.toMatch(/\bBuffer\./);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Synthetic image builders for Wave 2 end-to-end conformance
+// ---------------------------------------------------------------------------
+
+const concatUint8 = (...parts: ReadonlyArray<Uint8Array>): Uint8Array => {
+  let total = 0;
+  for (const part of parts) {
+    total += part.byteLength;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+};
+
+const makeSyntheticRgbJpeg = (width: number, height: number): Uint8Array => {
+  const segment = (marker: number, payload: Uint8Array): Uint8Array => {
+    const len = payload.byteLength + 2;
+    const out = new Uint8Array(2 + len);
+    out[0] = 0xff;
+    out[1] = marker;
+    out[2] = (len >> 8) & 0xff;
+    out[3] = len & 0xff;
+    out.set(payload, 4);
+    return out;
+  };
+
+  const components = 3;
+  const sofPayload = new Uint8Array(6 + components * 3);
+  sofPayload[0] = 8; // precision
+  sofPayload[1] = (height >> 8) & 0xff;
+  sofPayload[2] = height & 0xff;
+  sofPayload[3] = (width >> 8) & 0xff;
+  sofPayload[4] = width & 0xff;
+  sofPayload[5] = components;
+  for (let i = 0; i < components; i++) {
+    sofPayload[6 + i * 3] = i + 1;
+    sofPayload[6 + i * 3 + 1] = 0x11;
+    sofPayload[6 + i * 3 + 2] = 0;
+  }
+
+  const sosPayload = new Uint8Array(1 + components * 2 + 3);
+  sosPayload[0] = components;
+  for (let i = 0; i < components; i++) {
+    sosPayload[1 + i * 2] = i + 1;
+    sosPayload[1 + i * 2 + 1] = 0x00;
+  }
+  sosPayload[1 + components * 2 + 1] = 63;
+
+  return concatUint8(
+    new Uint8Array([0xff, 0xd8]), // SOI
+    segment(
+      0xe0,
+      new Uint8Array([
+        0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+      ]),
+    ),
+    segment(0xc0, sofPayload),
+    segment(0xda, sosPayload),
+    new Uint8Array([0x00, 0x3f, 0xff, 0xd9]), // scan + EOI
+  );
+};
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+const computeCrc32 = (bytes: Uint8Array): number => {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    c = (CRC32_TABLE[(c ^ (bytes[i] ?? 0)) & 0xff] ?? 0) ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+};
+
+const writeU32BE = (buf: Uint8Array, offset: number, value: number): void => {
+  buf[offset] = (value >>> 24) & 0xff;
+  buf[offset + 1] = (value >>> 16) & 0xff;
+  buf[offset + 2] = (value >>> 8) & 0xff;
+  buf[offset + 3] = value & 0xff;
+};
+
+const makePngChunk = (type: string, data: Uint8Array): Uint8Array => {
+  const out = new Uint8Array(12 + data.byteLength);
+  writeU32BE(out, 0, data.byteLength);
+  for (let i = 0; i < 4; i++) {
+    out[4 + i] = type.charCodeAt(i);
+  }
+  out.set(data, 8);
+  writeU32BE(out, 8 + data.byteLength, computeCrc32(out.subarray(4, 8 + data.byteLength)));
+  return out;
+};
+
+const makeSyntheticRgbaPng = (width: number, height: number): Effect.Effect<Uint8Array, unknown> =>
+  Effect.gen(function* () {
+    const rowBytes = width * 4;
+    const raw = new Uint8Array(height * (rowBytes + 1));
+    for (let y = 0; y < height; y++) {
+      const rowOffset = y * (rowBytes + 1);
+      raw[rowOffset] = 0; // filter None
+      for (let x = 0; x < width; x++) {
+        const px = rowOffset + 1 + x * 4;
+        raw[px] = (x * 80) & 0xff; // R
+        raw[px + 1] = (y * 80) & 0xff; // G
+        raw[px + 2] = 180; // B
+        raw[px + 3] = x === 0 ? 128 : 255; // A (semi-transparent + opaque -> triggers /SMask)
+      }
+    }
+
+    const idat = yield* Codec.flateEncode(raw);
+    const ihdr = new Uint8Array(13);
+    writeU32BE(ihdr, 0, width);
+    writeU32BE(ihdr, 4, height);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // color type RGBA
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+
+    return concatUint8(
+      new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      makePngChunk("IHDR", ihdr),
+      makePngChunk("IDAT", idat),
+      makePngChunk("IEND", new Uint8Array(0)),
+    );
+  });
+
+describe("Wave 2 Conformance Suite (M3 + M4)", () => {
+  it("builds a rich multi-page PDF with Page, FontProvider, Draw+Color, Image (JPEG+RGBA PNG SMask), merge, and embedPdf, verified by pdf-lib and Document.load", async () => {
+    const pdfBytes = await Effect.runPromise(
+      Effect.gen(function* () {
+        const fontProvider = yield* Font.FontProvider;
+
+        // 1. Create a reusable stamp document to embed as a Form XObject via Page.embedPdf
+        let stampDoc = yield* create({ pages: [{ width: 160, height: 60 }] });
+        const [stampFont, stampDocWithFont] = yield* fontProvider.embedStandardFont(
+          stampDoc,
+          "Helvetica-Bold",
+        );
+        stampDoc = stampDocWithFont;
+        stampDoc = yield* Page.addPageResource(
+          stampDoc,
+          0,
+          "Font",
+          stampFont.resourceName,
+          stampFont.ref,
+        );
+        const stampStream = Draw.empty().pipe(
+          Draw.drawRectangle({
+            x: 2,
+            y: 2,
+            width: 156,
+            height: 56,
+            color: Color.rgb(0.95, 0.97, 1),
+            borderColor: Color.rgb(0.1, 0.3, 0.7),
+            borderWidth: 2,
+          }),
+          Draw.beginText,
+          Draw.setFillColor(Color.rgb(0.1, 0.2, 0.5)),
+          Draw.setFont(stampFont.resourceName, 14),
+          Draw.moveText(14, 24),
+          Draw.showText("EMBEDDED FORM"),
+          Draw.endText,
+        );
+        stampDoc = yield* Draw.applyToPage(stampDoc, 0, stampStream);
+
+        // 2. Create a second document to merge into the main document
+        let appendixDoc = yield* create({ pages: [{ width: 595, height: 842 }] });
+        const appendixStream = Draw.empty().pipe(
+          Draw.drawCircle({
+            x: 300,
+            y: 420,
+            radius: 60,
+            color: Color.cmyk(0.1, 0.4, 0.2, 0),
+            opacity: 0.75,
+          }),
+        );
+        appendixDoc = yield* Draw.applyToPage(appendixDoc, 0, appendixStream);
+
+        // 3. Create the main multi-page document using Page APIs
+        let mainDoc = yield* create({
+          pages: [{ width: 612, height: 792 }],
+          metadata: {
+            title: "Wave 2 M3+M4 End-to-End",
+            author: "effect-pdf",
+          },
+        });
+        mainDoc = yield* Page.addPage(mainDoc, Page.PageSizes.Letter);
+        mainDoc = yield* Page.setRotation(mainDoc, 1, 90);
+
+        // 4. Embed Standard 14 font via FontProvider, measure and wrap text
+        const [helvetica, docWithFont] = yield* fontProvider.embedStandardFont(
+          mainDoc,
+          "Helvetica",
+        );
+        mainDoc = docWithFont;
+        const wrappedLines = Font.wrapText(
+          helvetica,
+          "Effect-native PDF generation with vector graphics, fonts, and images.",
+          14,
+          240,
+        );
+        expect(wrappedLines.length).toBeGreaterThan(1);
+        const firstLineMetrics = Font.measureText(helvetica, wrappedLines[0]!, 14);
+        expect(firstLineMetrics.width).toBeGreaterThan(0);
+        expect(firstLineMetrics.width).toBeLessThanOrEqual(240);
+        expect(firstLineMetrics.height).toBeGreaterThan(0);
+
+        // 5. Embed synthetic JPEG and RGBA PNG (with /SMask) via Image
+        const jpegBytes = makeSyntheticRgbJpeg(32, 24);
+        const pngBytes = yield* makeSyntheticRgbaPng(4, 4);
+        const [jpegImg, docWithJpeg] = yield* Image.embedJpeg(mainDoc, jpegBytes);
+        mainDoc = docWithJpeg;
+        expect(jpegImg.width).toBe(32);
+        expect(jpegImg.height).toBe(24);
+        expect(jpegImg.hasAlpha).toBe(false);
+
+        const [pngImg, docWithPng] = yield* Image.embedPng(mainDoc, pngBytes);
+        mainDoc = docWithPng;
+        expect(pngImg.width).toBe(4);
+        expect(pngImg.height).toBe(4);
+        expect(pngImg.hasAlpha).toBe(true);
+        expect(pngImg.smaskRef).toBeDefined();
+
+        // 6. Embed stampDoc page 0 as a Form XObject via Page.embedPdf
+        const [embeddedForm, docWithForm] = yield* Page.embedPdf(mainDoc, stampDoc, 0);
+        mainDoc = docWithForm;
+        expect(embeddedForm.width).toBe(160);
+        expect(embeddedForm.height).toBe(60);
+
+        // Register font and XObjects on page 0
+        mainDoc = yield* Page.addPageResource(
+          mainDoc,
+          0,
+          "Font",
+          helvetica.resourceName,
+          helvetica.ref,
+        );
+        mainDoc = yield* Page.addPageResource(mainDoc, 0, "XObject", "ImJpeg", jpegImg.ref);
+        mainDoc = yield* Page.addPageResource(mainDoc, 0, "XObject", "ImPng", pngImg.ref);
+        mainDoc = yield* Page.addPageResource(mainDoc, 0, "XObject", "FmStamp", embeddedForm.ref);
+
+        // 7. Build page 0 content stream with vector shapes, SVG path, ExtGState opacity, text, images, and Form XObject
+        const accentColor = yield* Color.fromHex("#2563EB");
+        let page0Stream = Draw.empty().pipe(
+          Draw.drawRectangle({
+            x: 40,
+            y: 660,
+            width: 260,
+            height: 90,
+            color: accentColor,
+            borderColor: Color.Colors.Black,
+            borderWidth: 1.5,
+            opacity: 0.5,
+          }),
+          Draw.drawCircle({
+            x: 420,
+            y: 700,
+            radius: 36,
+            color: Color.rgb(0.9, 0.3, 0.2),
+            borderColor: Color.gray(0.2),
+            borderWidth: 2,
+          }),
+          Draw.drawSvgPath("M 0 0 L 40 0 L 20 35 Z", {
+            x: 480,
+            y: 675,
+            color: Color.rgb(0.2, 0.7, 0.4),
+            borderColor: Color.Colors.Black,
+            borderWidth: 1,
+          }),
+          Draw.drawImage("ImJpeg", { x: 40, y: 500, width: 120, height: 90 }),
+          Draw.drawImage("ImPng", { x: 180, y: 500, width: 80, height: 80, opacity: 0.85 }),
+          Draw.withState((s) => s.pipe(Draw.translate(300, 510), Draw.drawXObject("FmStamp"))),
+        );
+
+        // Draw wrapped text lines
+        page0Stream = page0Stream.pipe(
+          Draw.beginText,
+          Draw.setFillColor(Color.Colors.Black),
+          Draw.setFont(helvetica.resourceName, 14),
+          Draw.moveText(48, 725),
+        );
+        for (let i = 0; i < wrappedLines.length; i++) {
+          if (i > 0) {
+            page0Stream = Draw.moveText(page0Stream, 0, -18);
+          }
+          page0Stream = Draw.showText(page0Stream, wrappedLines[i]!);
+        }
+        page0Stream = Draw.endText(page0Stream);
+
+        expect(Draw.getExtGStates(page0Stream).length).toBeGreaterThanOrEqual(2);
+        mainDoc = yield* Draw.applyToPage(mainDoc, 0, page0Stream);
+
+        // 8. Merge appendixDoc onto mainDoc (total 3 pages: Letter, Letter rotated 90, A4-ish 595x842)
+        const mergedDoc = (yield* Page.merge([mainDoc, appendixDoc])).pipe(
+          Document.setMetadata({
+            title: "Wave 2 M3+M4 End-to-End",
+            author: "effect-pdf",
+          }),
+        );
+        expect(Page.getPageCount(mergedDoc)).toBe(3);
+
+        return yield* save(mergedDoc);
+      }).pipe(Effect.provide(Font.FontProvider.Default)),
+    );
+
+    // Verify with pdf-lib
+    const pdfLibDoc = await PDFDocument.load(pdfBytes);
+    expect(pdfLibDoc.getPageCount()).toBe(3);
+    expect(pdfLibDoc.getTitle()).toBe("Wave 2 M3+M4 End-to-End");
+    expect(pdfLibDoc.getPage(0).getSize()).toEqual({ width: 612, height: 792 });
+    expect(pdfLibDoc.getPage(1).getSize()).toEqual({ width: 612, height: 792 });
+    expect(pdfLibDoc.getPage(1).getRotation().angle).toBe(90);
+    expect(pdfLibDoc.getPage(2).getSize()).toEqual({ width: 595, height: 842 });
+
+    // Inspect Page 0 resources (Fonts, XObjects including JPEG, PNG+SMask, Form XObject, and ExtGState) in pdf-lib
+    const page0Resources = pdfLibDoc.getPage(0).node.Resources();
+    expect(page0Resources).toBeDefined();
+
+    const fontDict = page0Resources?.lookupMaybe(PDFName.of("Font"), PDFDict);
+    expect(fontDict).toBeDefined();
+    expect(fontDict?.keys().length).toBeGreaterThanOrEqual(1);
+
+    const extGStateDict = page0Resources?.lookupMaybe(PDFName.of("ExtGState"), PDFDict);
+    expect(extGStateDict).toBeDefined();
+    expect(extGStateDict?.keys().length).toBeGreaterThanOrEqual(2);
+
+    const xObjectDict = page0Resources?.lookupMaybe(PDFName.of("XObject"), PDFDict);
+    expect(xObjectDict).toBeDefined();
+    expect(xObjectDict?.get(PDFName.of("ImJpeg"))).toBeInstanceOf(PDFRef);
+    expect(xObjectDict?.get(PDFName.of("ImPng"))).toBeInstanceOf(PDFRef);
+    expect(xObjectDict?.get(PDFName.of("FmStamp"))).toBeInstanceOf(PDFRef);
+
+    const jpegObj = pdfLibDoc.context.lookup(xObjectDict!.get(PDFName.of("ImJpeg"))!);
+    expect(jpegObj).toBeInstanceOf(PDFStream);
+    expect((jpegObj as PDFStream).dict.get(PDFName.of("Subtype"))).toBe(PDFName.of("Image"));
+    expect((jpegObj as PDFStream).dict.get(PDFName.of("Filter"))).toBe(PDFName.of("DCTDecode"));
+
+    const pngObj = pdfLibDoc.context.lookup(xObjectDict!.get(PDFName.of("ImPng"))!);
+    expect(pngObj).toBeInstanceOf(PDFStream);
+    expect((pngObj as PDFStream).dict.get(PDFName.of("Subtype"))).toBe(PDFName.of("Image"));
+    expect((pngObj as PDFStream).dict.get(PDFName.of("SMask"))).toBeInstanceOf(PDFRef);
+
+    const formObj = pdfLibDoc.context.lookup(xObjectDict!.get(PDFName.of("FmStamp"))!);
+    expect(formObj).toBeInstanceOf(PDFStream);
+    expect((formObj as PDFStream).dict.get(PDFName.of("Subtype"))).toBe(PDFName.of("Form"));
+
+    // Round-trip through effect-pdf Document.load()
+    const reloaded = await Effect.runPromise(load(pdfBytes));
+    expect(Page.getPageCount(reloaded)).toBe(3);
+    expect(reloaded.metadata.title).toBe("Wave 2 M3+M4 End-to-End");
+    expect(
+      Page.getPages(reloaded).map((p) => ({ w: p.width, h: p.height, rot: p.rotation })),
+    ).toEqual([
+      { w: 612, h: 792, rot: 0 },
+      { w: 612, h: 792, rot: 90 },
+      { w: 595, h: 842, rot: 0 },
+    ]);
   });
 });

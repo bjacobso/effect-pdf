@@ -66,6 +66,30 @@
       "types": "./dist/Document.d.ts",
       "import": "./dist/Document.js"
     },
+    "./Page": {
+      "types": "./dist/Page.d.ts",
+      "import": "./dist/Page.js"
+    },
+    "./Color": {
+      "types": "./dist/Color.d.ts",
+      "import": "./dist/Color.js"
+    },
+    "./Draw": {
+      "types": "./dist/Draw.d.ts",
+      "import": "./dist/Draw.js"
+    },
+    "./StandardFonts": {
+      "types": "./dist/StandardFonts.d.ts",
+      "import": "./dist/StandardFonts.js"
+    },
+    "./Font": {
+      "types": "./dist/Font.d.ts",
+      "import": "./dist/Font.js"
+    },
+    "./Image": {
+      "types": "./dist/Image.d.ts",
+      "import": "./dist/Image.js"
+    },
     "./node": {
       "types": "./dist/node.d.ts",
       "import": "./dist/node.js"
