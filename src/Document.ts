@@ -484,6 +484,61 @@ export const getCatalog = (self: PdfDocument): PdfDict | undefined => {
   return catalog !== undefined && isPdfDict(catalog) ? catalog : undefined;
 };
 
+const collectPageSpecsSync = (self: PdfDocument): ReadonlyArray<PdfPageSpec> => {
+  const catalog = getCatalog(self);
+  if (catalog === undefined) {
+    return self.pages;
+  }
+  const pages: Array<PdfPageSpec> = [];
+  const visited = new Set<number>();
+
+  const walk = (
+    nodeRefOrObj: PdfObject | undefined,
+    inheritedMediaBox: PdfPageSpec | undefined,
+  ): void => {
+    if (nodeRefOrObj === undefined) {
+      return;
+    }
+    if (isPdfRef(nodeRefOrObj)) {
+      if (visited.has(nodeRefOrObj.objectNumber)) {
+        return;
+      }
+      visited.add(nodeRefOrObj.objectNumber);
+    }
+
+    const node = resolve(self, nodeRefOrObj);
+    if (node === undefined || !isPdfDict(node)) {
+      return;
+    }
+
+    const mediaBox =
+      parseMediaBox((o) => resolve(self, o), node.entries.get("MediaBox")) ?? inheritedMediaBox;
+    const typeObj = resolve(self, node.entries.get("Type"));
+    const nodeType = typeObj !== undefined && isPdfName(typeObj) ? typeObj.value : undefined;
+
+    if (nodeType === "Page") {
+      pages.push(mediaBox ?? LETTER_PAGE);
+      return;
+    }
+
+    const kidsObj = resolve(self, node.entries.get("Kids"));
+    if (kidsObj !== undefined && isPdfArray(kidsObj)) {
+      for (const kid of kidsObj.items) {
+        walk(kid, mediaBox);
+      }
+    }
+  };
+
+  walk(catalog.entries.get("Pages"), undefined);
+  return pages;
+};
+
+export const syncPages = (self: PdfDocument): PdfDocument =>
+  makeDocument({
+    ...self,
+    pages: collectPageSpecsSync(self),
+  });
+
 export const allocateObject: {
   (obj: PdfObject, generation?: number): (self: PdfDocument) => readonly [PdfRef, PdfDocument];
   (self: PdfDocument, obj: PdfObject, generation?: number): readonly [PdfRef, PdfDocument];
