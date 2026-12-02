@@ -5,7 +5,19 @@ import { PDFDocument } from "pdf-lib";
 import { describe, expect, it } from "vitest";
 import { PdfFormError } from "../src/Diagnostic.js";
 import * as Document from "../src/Document.js";
-import { pdfArray, pdfDict, pdfName, pdfNumber, pdfString } from "../src/Object.js";
+import * as Form from "../src/Form.js";
+import {
+  isPdfArray,
+  isPdfDict,
+  isPdfRef,
+  isPdfStream,
+  pdfArray,
+  pdfDict,
+  pdfName,
+  pdfNumber,
+  pdfStream,
+  pdfString,
+} from "../src/Object.js";
 import * as PdfSchema from "../src/Schema.js";
 
 const buildSampleAcroFormPdf = async (): Promise<Uint8Array> => {
@@ -444,5 +456,130 @@ describe("Schema (AcroForm decode & fill)", () => {
     const inputs = Object.keys(result.metafile.inputs);
     expect(inputs.some((input) => input.startsWith("node:"))).toBe(false);
     expect(result.outputFiles[0]?.text).not.toMatch(/node:(fs|path|os|crypto|stream|zlib|buffer)/);
+  });
+
+  it("generates /AP /N appearance streams via Form.ts when filling with Schema.fillForm", async () => {
+    const decoder = new TextDecoder();
+    const bytes = await buildSampleAcroFormPdf();
+
+    const getWidgetRef = (doc: Document.PdfDocument, fieldRef: Form.TextField["ref"]) => {
+      const obj = Document.resolve(doc, fieldRef);
+      if (obj !== undefined && isPdfDict(obj)) {
+        const kids = Document.resolve(doc, obj.entries.get("Kids"));
+        if (kids !== undefined && isPdfArray(kids) && kids.items.length > 0) {
+          const firstKid = kids.items[0];
+          if (firstKid !== undefined && isPdfRef(firstKid)) {
+            return firstKid;
+          }
+        }
+      }
+      return fieldRef;
+    };
+
+    const filledDoc = await Effect.runPromise(
+      Effect.gen(function* () {
+        const doc = yield* Document.load(bytes);
+
+        // Strip /AP from fullName and country widgets first so we prove fillForm regenerates them
+        const fullNameField = yield* Form.getTextField(doc, "fullName");
+        const countryField = yield* Form.getDropdown(doc, "country");
+        let stripped = doc;
+        for (const fieldRef of [fullNameField.ref, countryField.ref]) {
+          const widgetRef = getWidgetRef(stripped, fieldRef);
+          const obj = Document.resolve(stripped, widgetRef);
+          if (obj !== undefined && isPdfDict(obj)) {
+            const nextEntries = new Map(obj.entries);
+            nextEntries.delete("AP");
+            stripped = Document.setObject(stripped, widgetRef, pdfDict(nextEntries));
+          }
+        }
+
+        return yield* PdfSchema.fillForm(stripped, ApplicationSchema, {
+          fullName: "Katherine Johnson",
+          age: 50,
+          startDate: new Date("2026-07-04T00:00:00.000Z"),
+          notes: "Orbital mechanics",
+          agree: true,
+          country: "Canada",
+          plan: "Pro",
+          tags: ["pdf", "typescript"],
+        });
+      }),
+    );
+
+    const fullNameField = await Effect.runPromise(Form.getTextField(filledDoc, "fullName"));
+    const fullNameWidget = Document.resolve(filledDoc, getWidgetRef(filledDoc, fullNameField.ref));
+    expect(fullNameWidget !== undefined && isPdfDict(fullNameWidget)).toBe(true);
+    if (fullNameWidget !== undefined && isPdfDict(fullNameWidget)) {
+      const apObj = Document.resolve(filledDoc, fullNameWidget.entries.get("AP"));
+      expect(apObj !== undefined && isPdfDict(apObj)).toBe(true);
+      if (apObj !== undefined && isPdfDict(apObj)) {
+        const nStream = Document.resolve(filledDoc, apObj.entries.get("N"));
+        expect(nStream !== undefined && isPdfStream(nStream)).toBe(true);
+        if (nStream !== undefined && isPdfStream(nStream)) {
+          expect(decoder.decode(nStream.data)).toContain("(Katherine Johnson) Tj");
+        }
+      }
+    }
+
+    const countryField = await Effect.runPromise(Form.getDropdown(filledDoc, "country"));
+    const countryWidget = Document.resolve(filledDoc, getWidgetRef(filledDoc, countryField.ref));
+    expect(countryWidget !== undefined && isPdfDict(countryWidget)).toBe(true);
+    if (countryWidget !== undefined && isPdfDict(countryWidget)) {
+      const apObj = Document.resolve(filledDoc, countryWidget.entries.get("AP"));
+      expect(apObj !== undefined && isPdfDict(apObj)).toBe(true);
+      if (apObj !== undefined && isPdfDict(apObj)) {
+        const nStream = Document.resolve(filledDoc, apObj.entries.get("N"));
+        expect(nStream !== undefined && isPdfStream(nStream)).toBe(true);
+        if (nStream !== undefined && isPdfStream(nStream)) {
+          expect(decoder.decode(nStream.data)).toContain("(Canada) Tj");
+        }
+      }
+    }
+
+    // Verify saved PDF loads cleanly in pdf-lib with updated values
+    const saved = await Effect.runPromise(Document.save(filledDoc));
+    const pdfLibDoc = await PDFDocument.load(saved);
+    const pdfLibForm = pdfLibDoc.getForm();
+    expect(pdfLibForm.getTextField("fullName").getText()).toBe("Katherine Johnson");
+    expect(pdfLibForm.getDropdown("country").getSelected()).toEqual(["Canada"]);
+  });
+
+  it("rejects XFA-only forms in decodeForm and fillForm via Form.ts backend", async () => {
+    const xfaDoc = await Effect.runPromise(
+      Effect.gen(function* () {
+        const base = yield* Document.create();
+        const xfaBytes = new TextEncoder().encode("<xdp:xdp/>");
+        const [xfaRef, d1] = Document.allocateObject(
+          base,
+          pdfStream(pdfDict([["Length", pdfNumber(xfaBytes.byteLength)]]), xfaBytes),
+        );
+        const [acroRef, d2] = Document.allocateObject(
+          d1,
+          pdfDict([
+            ["XFA", xfaRef],
+            ["Fields", pdfArray([])],
+          ]),
+        );
+        const catalog = Document.getCatalog(d2)!;
+        const nextCatalog = new Map(catalog.entries);
+        nextCatalog.set("AcroForm", acroRef);
+        return Document.setObject(d2, d2.catalogRef, pdfDict(nextCatalog));
+      }),
+    );
+
+    const SimpleSchema = Schema.Struct({ name: PdfSchema.PdfTextField });
+
+    const decodeErr = await Effect.runPromise(
+      Effect.flip(PdfSchema.decodeForm(xfaDoc, SimpleSchema)),
+    );
+    expect(decodeErr._tag).toBe("PdfFormError");
+    expect(decodeErr.message).toContain("XFA-only forms are not supported");
+
+    const fillErr = await Effect.runPromise(
+      Effect.flip(PdfSchema.fillForm(xfaDoc, SimpleSchema, { name: "Ada" })),
+    );
+    expect(fillErr._tag).toBe("PdfFormError");
+    expect(fillErr.message).toContain("XFA-only forms are not supported");
   });
 });

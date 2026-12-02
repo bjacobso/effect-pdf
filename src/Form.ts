@@ -8,6 +8,7 @@ import {
   isPdfDict,
   isPdfHexString,
   isPdfName,
+  isPdfNull,
   isPdfNumber,
   isPdfRef,
   isPdfStream,
@@ -109,7 +110,31 @@ export interface Button {
   readonly readOnly: boolean;
 }
 
-export type PdfFormField = TextField | CheckBox | RadioGroup | Dropdown | OptionList | Button;
+export interface SignatureField {
+  readonly _tag: "SignatureField";
+  readonly name: string;
+  readonly ref: PdfRef;
+  readonly isSigned: boolean;
+  readonly signerName?: string | undefined;
+  readonly reason?: string | undefined;
+  readonly location?: string | undefined;
+  readonly signingTime?: string | undefined;
+  readonly filter?: string | undefined;
+  readonly subFilter?: string | undefined;
+  readonly byteRange?: ReadonlyArray<number> | undefined;
+  readonly contentsLength?: number | undefined;
+  readonly readOnly: boolean;
+  readonly required: boolean;
+}
+
+export type PdfFormField =
+  | TextField
+  | CheckBox
+  | RadioGroup
+  | Dropdown
+  | OptionList
+  | Button
+  | SignatureField;
 
 // ---------------------------------------------------------------------------
 // Creation Option Types
@@ -200,6 +225,30 @@ export interface CreateButtonOptions {
   readonly label?: string | undefined;
   readonly fontSize?: number | undefined;
   readonly readOnly?: boolean | undefined;
+}
+
+export interface CreateSignatureFieldOptions {
+  readonly name: string;
+  readonly pageIndex: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly required?: boolean | undefined;
+  readonly readOnly?: boolean | undefined;
+}
+
+export interface GetFieldsOptions {
+  readonly allowXfa?: boolean | undefined;
+}
+
+export interface FillFieldsOptions {
+  readonly allowXfa?: boolean | undefined;
+}
+
+export interface FlattenOptions {
+  readonly allowSigned?: boolean | undefined;
+  readonly allowXfa?: boolean | undefined;
 }
 
 export type FillFieldValue = string | boolean | ReadonlyArray<string>;
@@ -375,6 +424,37 @@ const getAcroFormInfo = (
     return undefined;
   }
   return { ...(ref !== undefined ? { ref } : {}), dict: resolved };
+};
+
+const XFA_ONLY_ERROR_MESSAGE =
+  "XFA-only forms are not supported by AcroForm operations; use Xfa.readXfaData/fillXfaData or stripXfa";
+
+const isXfaOnlyForm = (doc: Document.PdfDocument): boolean => {
+  const acroInfo = getAcroFormInfo(doc);
+  if (acroInfo === undefined) {
+    return false;
+  }
+  const xfaEntry = acroInfo.dict.entries.get("XFA");
+  if (xfaEntry === undefined) {
+    return false;
+  }
+  const resolvedXfa = Document.resolve(doc, xfaEntry);
+  if (resolvedXfa !== undefined && isPdfNull(resolvedXfa)) {
+    return false;
+  }
+  const fieldsObj = Document.resolve(doc, acroInfo.dict.entries.get("Fields"));
+  const hasFields = fieldsObj !== undefined && isPdfArray(fieldsObj) && fieldsObj.items.length > 0;
+  return !hasFields;
+};
+
+const checkNotXfaOnly = (
+  doc: Document.PdfDocument,
+  allowXfa?: boolean,
+): Effect.Effect<void, PdfFormError> => {
+  if (allowXfa !== true && isXfaOnlyForm(doc)) {
+    return failForm(XFA_ONLY_ERROR_MESSAGE);
+  }
+  return Effect.void;
 };
 
 const extractChoiceOptions = (
@@ -754,6 +834,77 @@ const collectInternalFields = (doc: Document.PdfDocument): ReadonlyArray<Interna
           required,
         };
       }
+    } else if (ft === "Sig") {
+      const isSigned = resolvedV !== undefined && isPdfDict(resolvedV);
+      let signerName: string | undefined;
+      let reason: string | undefined;
+      let location: string | undefined;
+      let signingTime: string | undefined;
+      let filter: string | undefined;
+      let subFilter: string | undefined;
+      let byteRange: ReadonlyArray<number> | undefined;
+      let contentsLength: number | undefined;
+
+      if (isSigned) {
+        signerName = decodePdfTextString(Document.resolve(doc, resolvedV.entries.get("Name")));
+        reason = decodePdfTextString(Document.resolve(doc, resolvedV.entries.get("Reason")));
+        location = decodePdfTextString(Document.resolve(doc, resolvedV.entries.get("Location")));
+        signingTime = decodePdfTextString(Document.resolve(doc, resolvedV.entries.get("M")));
+
+        const filterObj = Document.resolve(doc, resolvedV.entries.get("Filter"));
+        if (filterObj !== undefined && isPdfName(filterObj)) {
+          filter = filterObj.value;
+        }
+
+        const subFilterObj = Document.resolve(doc, resolvedV.entries.get("SubFilter"));
+        if (subFilterObj !== undefined && isPdfName(subFilterObj)) {
+          subFilter = subFilterObj.value;
+        }
+
+        const brObj = Document.resolve(doc, resolvedV.entries.get("ByteRange"));
+        if (brObj !== undefined && isPdfArray(brObj)) {
+          const nums: Array<number> = [];
+          let allNumbers = true;
+          for (const item of brObj.items) {
+            const r = Document.resolve(doc, item);
+            if (r !== undefined && isPdfNumber(r)) {
+              nums.push(r.value);
+            } else {
+              allNumbers = false;
+              break;
+            }
+          }
+          if (allNumbers && nums.length > 0) {
+            byteRange = nums;
+          }
+        }
+
+        const contentsObj = Document.resolve(doc, resolvedV.entries.get("Contents"));
+        if (contentsObj !== undefined) {
+          if (isPdfHexString(contentsObj)) {
+            contentsLength = contentsObj.bytes.byteLength;
+          } else if (isPdfString(contentsObj)) {
+            contentsLength = contentsObj.value.length;
+          }
+        }
+      }
+
+      field = {
+        _tag: "SignatureField",
+        name: qualifiedName,
+        ref: nodeObj,
+        isSigned,
+        ...(signerName !== undefined ? { signerName } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+        ...(location !== undefined ? { location } : {}),
+        ...(signingTime !== undefined ? { signingTime } : {}),
+        ...(filter !== undefined ? { filter } : {}),
+        ...(subFilter !== undefined ? { subFilter } : {}),
+        ...(byteRange !== undefined ? { byteRange } : {}),
+        ...(contentsLength !== undefined ? { contentsLength } : {}),
+        readOnly,
+        required,
+      };
     }
 
     if (field !== undefined) {
@@ -1301,10 +1452,25 @@ const generateButtonAppearance = (
 // Reading AcroForms
 // ---------------------------------------------------------------------------
 
-export const getFields = (
-  doc: Document.PdfDocument,
-): Effect.Effect<ReadonlyArray<PdfFormField>, PdfFormError> =>
-  Effect.sync(() => collectInternalFields(doc).map((r) => r.field));
+export const getFields: {
+  (
+    options?: GetFieldsOptions,
+  ): (doc: Document.PdfDocument) => Effect.Effect<ReadonlyArray<PdfFormField>, PdfFormError>;
+  (
+    doc: Document.PdfDocument,
+    options?: GetFieldsOptions,
+  ): Effect.Effect<ReadonlyArray<PdfFormField>, PdfFormError>;
+} = Fn.dual(
+  (args) => Document.isPdfDocument(args[0]),
+  (
+    doc: Document.PdfDocument,
+    options?: GetFieldsOptions,
+  ): Effect.Effect<ReadonlyArray<PdfFormField>, PdfFormError> =>
+    Effect.gen(function* () {
+      yield* checkNotXfaOnly(doc, options?.allowXfa);
+      return collectInternalFields(doc).map((r) => r.field);
+    }),
+);
 
 export const getField: {
   (name: string): (doc: Document.PdfDocument) => Effect.Effect<PdfFormField, PdfFormError>;
@@ -1358,35 +1524,59 @@ export const getButton: {
   (doc: Document.PdfDocument, name: string): Effect.Effect<Button, PdfFormError>;
 } = Fn.dual(2, (doc: Document.PdfDocument, name: string) => getTypedField(doc, name, "Button"));
 
-export const getFieldValues = (
-  doc: Document.PdfDocument,
-): Effect.Effect<Record<string, unknown>, PdfFormError> =>
-  Effect.map(getFields(doc), (fields) => {
-    const out: Record<string, unknown> = {};
-    for (const field of fields) {
-      switch (field._tag) {
-        case "TextField":
-          out[field.name] = field.value;
-          break;
-        case "CheckBox":
-          out[field.name] = field.checked;
-          break;
-        case "RadioGroup":
-          out[field.name] = field.selected;
-          break;
-        case "Dropdown":
-          out[field.name] = field.selected;
-          break;
-        case "OptionList":
-          out[field.name] = field.selected;
-          break;
-        case "Button":
-          out[field.name] = field.label;
-          break;
+export const getSignatureField: {
+  (name: string): (doc: Document.PdfDocument) => Effect.Effect<SignatureField, PdfFormError>;
+  (doc: Document.PdfDocument, name: string): Effect.Effect<SignatureField, PdfFormError>;
+} = Fn.dual(2, (doc: Document.PdfDocument, name: string) =>
+  getTypedField(doc, name, "SignatureField"),
+);
+
+export const hasSignatures = (doc: Document.PdfDocument): boolean =>
+  collectInternalFields(doc).some((r) => r.field._tag === "SignatureField" && r.field.isSigned);
+
+export const getFieldValues: {
+  (
+    options?: GetFieldsOptions,
+  ): (doc: Document.PdfDocument) => Effect.Effect<Record<string, unknown>, PdfFormError>;
+  (
+    doc: Document.PdfDocument,
+    options?: GetFieldsOptions,
+  ): Effect.Effect<Record<string, unknown>, PdfFormError>;
+} = Fn.dual(
+  (args) => Document.isPdfDocument(args[0]),
+  (
+    doc: Document.PdfDocument,
+    options?: GetFieldsOptions,
+  ): Effect.Effect<Record<string, unknown>, PdfFormError> =>
+    Effect.map(getFields(doc, options), (fields) => {
+      const out: Record<string, unknown> = {};
+      for (const field of fields) {
+        switch (field._tag) {
+          case "TextField":
+            out[field.name] = field.value;
+            break;
+          case "CheckBox":
+            out[field.name] = field.checked;
+            break;
+          case "RadioGroup":
+            out[field.name] = field.selected;
+            break;
+          case "Dropdown":
+            out[field.name] = field.selected;
+            break;
+          case "OptionList":
+            out[field.name] = field.selected;
+            break;
+          case "Button":
+            out[field.name] = field.label;
+            break;
+          case "SignatureField":
+            break;
+        }
       }
-    }
-    return out;
-  });
+      return out;
+    }),
+);
 
 // ---------------------------------------------------------------------------
 // Creating AcroForm Fields
@@ -1916,6 +2106,55 @@ export const createButton: {
     }),
 );
 
+export const createSignatureField: {
+  (
+    opts: CreateSignatureFieldOptions,
+  ): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
+  (
+    doc: Document.PdfDocument,
+    opts: CreateSignatureFieldOptions,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError>;
+} = Fn.dual(
+  2,
+  (
+    doc: Document.PdfDocument,
+    opts: CreateSignatureFieldOptions,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+    Effect.gen(function* () {
+      yield* validateFieldName(opts.name);
+      yield* validateRect(opts.x, opts.y, opts.width, opts.height, opts.name);
+      yield* ensureUniqueFieldName(doc, opts.name);
+
+      const pageRef = yield* getPageRefByIndex(doc, opts.pageIndex, opts.name);
+      const { doc: docWithAcro, acroFormRef } = yield* ensureAcroForm(doc);
+
+      let flags = 0;
+      if (opts.readOnly === true) {
+        flags |= FF_READ_ONLY;
+      }
+      if (opts.required === true) {
+        flags |= FF_REQUIRED;
+      }
+
+      const entries: Array<readonly [string, PdfObject]> = [
+        ["Type", pdfName("Annot")],
+        ["Subtype", pdfName("Widget")],
+        ["FT", pdfName("Sig")],
+        ["T", pdfString(opts.name)],
+        ["Rect", rectToPdfArray(opts.x, opts.y, opts.width, opts.height)],
+        ["P", pageRef],
+        ["F", pdfNumber(ANNOT_FLAG_PRINT)],
+      ];
+      if (flags !== 0) {
+        entries.push(["Ff", pdfNumber(flags)]);
+      }
+
+      const [fieldRef, docWithField] = Document.allocateObject(docWithAcro, pdfDict(entries));
+      const docWithForm = addFieldToAcroForm(docWithField, acroFormRef, fieldRef);
+      return yield* addWidgetToPageAnnots(docWithForm, pageRef, fieldRef);
+    }),
+);
+
 // ---------------------------------------------------------------------------
 // Filling Fields
 // ---------------------------------------------------------------------------
@@ -2355,18 +2594,22 @@ export const selectOptions: {
 export const fillFields: {
   (
     values: Record<string, FillFieldValue>,
+    options?: FillFieldsOptions,
   ): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
   (
     doc: Document.PdfDocument,
     values: Record<string, FillFieldValue>,
+    options?: FillFieldsOptions,
   ): Effect.Effect<Document.PdfDocument, PdfFormError>;
 } = Fn.dual(
-  2,
+  (args) => Document.isPdfDocument(args[0]),
   (
     doc: Document.PdfDocument,
     values: Record<string, FillFieldValue>,
+    options?: FillFieldsOptions,
   ): Effect.Effect<Document.PdfDocument, PdfFormError> =>
     Effect.gen(function* () {
+      yield* checkNotXfaOnly(doc, options?.allowXfa);
       let current = doc;
       for (const [name, value] of Object.entries(values)) {
         const field = yield* getField(current, name);
@@ -2411,6 +2654,9 @@ export const fillFields: {
           }
           case "Button": {
             return yield* failForm(`Cannot fill pushbutton field "${name}"`, name);
+          }
+          case "SignatureField": {
+            return yield* failForm(`Cannot fill signature field "${name}"`, name);
           }
         }
       }
@@ -2518,6 +2764,9 @@ const ensureWidgetAppearanceStream = (
     case "Button": {
       return generateButtonAppearance(doc, rect.width, rect.height, field.label, widgetDa);
     }
+    case "SignatureField": {
+      return [undefined, doc] as const;
+    }
   }
 };
 
@@ -2588,147 +2837,177 @@ const buildWidgetToPageMap = (doc: Document.PdfDocument): ReadonlyMap<number, Pd
   return map;
 };
 
-export const flatten = (
-  doc: Document.PdfDocument,
-): Effect.Effect<Document.PdfDocument, PdfFormError> =>
-  Effect.gen(function* () {
-    const acroInfo = getAcroFormInfo(doc);
-    if (acroInfo === undefined) {
-      return doc;
-    }
+export const flatten: {
+  (
+    options?: FlattenOptions,
+  ): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
+  (
+    doc: Document.PdfDocument,
+    options?: FlattenOptions,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError>;
+} = Fn.dual(
+  (args) => Document.isPdfDocument(args[0]),
+  (
+    doc: Document.PdfDocument,
+    options?: FlattenOptions,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+    Effect.gen(function* () {
+      yield* checkNotXfaOnly(doc, options?.allowXfa);
 
-    const records = collectInternalFields(doc);
-    const widgetToPage = buildWidgetToPageMap(doc);
-    const flattenedWidgetObjNums = new Set<number>();
-
-    let current = doc;
-    let apCounter = 1;
-
-    // Group draw operators per page so we append cleanly
-    const pageOpsMap = new Map<number, { readonly ref: PdfRef; readonly ops: Array<string> }>();
-
-    for (const record of records) {
-      for (const widget of record.widgets) {
-        flattenedWidgetObjNums.add(widget.ref.objectNumber);
-
-        const wDictObj = Document.resolve(current, widget.ref);
-        if (wDictObj === undefined || !isPdfDict(wDictObj)) {
-          continue;
-        }
-
-        const rect = parseRect(current, wDictObj.entries.get("Rect"));
-        if (rect === undefined || rect.width <= 0 || rect.height <= 0) {
-          continue;
-        }
-
-        // Determine owning page from /P or page /Annots scan
-        const pEntry = wDictObj.entries.get("P");
-        const ownerPageRef =
-          pEntry !== undefined && isPdfRef(pEntry)
-            ? pEntry
-            : widgetToPage.get(widget.ref.objectNumber);
-        if (ownerPageRef === undefined) {
-          continue;
-        }
-
-        const [apRef, docWithAp] = ensureWidgetAppearanceStream(
-          current,
-          record,
-          widget.ref,
-          wDictObj,
-          rect,
+      if (options?.allowSigned !== true && hasSignatures(doc)) {
+        return yield* failForm(
+          "Cannot flatten a signed PDF: flattening invalidates existing digital signatures. Pass { allowSigned: true } if this is intentional.",
         );
-        current = docWithAp;
-        if (apRef === undefined) {
-          continue;
+      }
+
+      const acroInfo = getAcroFormInfo(doc);
+      if (acroInfo === undefined) {
+        return doc;
+      }
+
+      const records = collectInternalFields(doc);
+      const widgetToPage = buildWidgetToPageMap(doc);
+      const flattenedWidgetObjNums = new Set<number>();
+
+      let current = doc;
+      let apCounter = 1;
+
+      // Group draw operators per page so we append cleanly
+      const pageOpsMap = new Map<number, { readonly ref: PdfRef; readonly ops: Array<string> }>();
+
+      for (const record of records) {
+        for (const widget of record.widgets) {
+          flattenedWidgetObjNums.add(widget.ref.objectNumber);
+
+          const wDictObj = Document.resolve(current, widget.ref);
+          if (wDictObj === undefined || !isPdfDict(wDictObj)) {
+            continue;
+          }
+
+          const rect = parseRect(current, wDictObj.entries.get("Rect"));
+          if (rect === undefined || rect.width <= 0 || rect.height <= 0) {
+            continue;
+          }
+
+          // Determine owning page from /P or page /Annots scan
+          const pEntry = wDictObj.entries.get("P");
+          const ownerPageRef =
+            pEntry !== undefined && isPdfRef(pEntry)
+              ? pEntry
+              : widgetToPage.get(widget.ref.objectNumber);
+          if (ownerPageRef === undefined) {
+            continue;
+          }
+
+          const [apRef, docWithAp] = ensureWidgetAppearanceStream(
+            current,
+            record,
+            widget.ref,
+            wDictObj,
+            rect,
+          );
+          current = docWithAp;
+          if (apRef === undefined) {
+            continue;
+          }
+
+          const apName = getNextFormApName(current, ownerPageRef, apCounter);
+          apCounter += 1;
+
+          current = yield* Page.addPageResource(
+            current,
+            ownerPageRef,
+            "XObject",
+            apName,
+            apRef,
+          ).pipe(
+            Effect.mapError(
+              (err) =>
+                new PdfFormError({
+                  message: `Failed to register appearance XObject /${apName} on page ${ownerPageRef.objectNumber}: ${err.message}`,
+                  fieldName: record.field.name,
+                  cause: err,
+                }),
+            ),
+          );
+
+          const op = buildPlacementOperators(current, apRef, apName, rect);
+          const existingBucket = pageOpsMap.get(ownerPageRef.objectNumber);
+          if (existingBucket !== undefined) {
+            existingBucket.ops.push(op);
+          } else {
+            pageOpsMap.set(ownerPageRef.objectNumber, { ref: ownerPageRef, ops: [op] });
+          }
         }
+      }
 
-        const apName = getNextFormApName(current, ownerPageRef, apCounter);
-        apCounter += 1;
-
-        current = yield* Page.addPageResource(current, ownerPageRef, "XObject", apName, apRef).pipe(
+      // Append accumulated appearance drawing operators to each affected page
+      for (const { ref: pageRef, ops } of pageOpsMap.values()) {
+        const contentBytes = textEncoder.encode(ops.join("\n"));
+        current = yield* Page.appendPageContent(current, pageRef, contentBytes).pipe(
           Effect.mapError(
             (err) =>
               new PdfFormError({
-                message: `Failed to register appearance XObject /${apName} on page ${ownerPageRef.objectNumber}: ${err.message}`,
-                fieldName: record.field.name,
+                message: `Failed to append flattened appearance content to page ${pageRef.objectNumber}: ${err.message}`,
                 cause: err,
               }),
           ),
         );
-
-        const op = buildPlacementOperators(current, apRef, apName, rect);
-        const existingBucket = pageOpsMap.get(ownerPageRef.objectNumber);
-        if (existingBucket !== undefined) {
-          existingBucket.ops.push(op);
-        } else {
-          pageOpsMap.set(ownerPageRef.objectNumber, { ref: ownerPageRef, ops: [op] });
-        }
-      }
-    }
-
-    // Append accumulated appearance drawing operators to each affected page
-    for (const { ref: pageRef, ops } of pageOpsMap.values()) {
-      const contentBytes = textEncoder.encode(ops.join("\n"));
-      current = yield* Page.appendPageContent(current, pageRef, contentBytes).pipe(
-        Effect.mapError(
-          (err) =>
-            new PdfFormError({
-              message: `Failed to append flattened appearance content to page ${pageRef.objectNumber}: ${err.message}`,
-              cause: err,
-            }),
-        ),
-      );
-    }
-
-    // Remove widget annotations from every page's /Annots
-    const pageRefs = Page.getPageRefs(current);
-    for (const pageRef of pageRefs) {
-      const pageObj = Document.resolve(current, pageRef);
-      if (pageObj === undefined || !isPdfDict(pageObj)) {
-        continue;
-      }
-      const annotsObj = Document.resolve(current, pageObj.entries.get("Annots"));
-      if (annotsObj === undefined || !isPdfArray(annotsObj)) {
-        continue;
       }
 
-      const remaining: Array<PdfObject> = [];
-      let changed = false;
-      for (const item of annotsObj.items) {
-        if (isPdfRef(item) && flattenedWidgetObjNums.has(item.objectNumber)) {
-          changed = true;
+      // Remove widget annotations from every page's /Annots
+      const pageRefs = Page.getPageRefs(current);
+      for (const pageRef of pageRefs) {
+        const pageObj = Document.resolve(current, pageRef);
+        if (pageObj === undefined || !isPdfDict(pageObj)) {
           continue;
         }
-        const resolvedAnnot = Document.resolve(current, item);
-        if (resolvedAnnot !== undefined && isPdfDict(resolvedAnnot)) {
-          const subtypeObj = Document.resolve(current, resolvedAnnot.entries.get("Subtype"));
-          if (subtypeObj !== undefined && isPdfName(subtypeObj) && subtypeObj.value === "Widget") {
+        const annotsObj = Document.resolve(current, pageObj.entries.get("Annots"));
+        if (annotsObj === undefined || !isPdfArray(annotsObj)) {
+          continue;
+        }
+
+        const remaining: Array<PdfObject> = [];
+        let changed = false;
+        for (const item of annotsObj.items) {
+          if (isPdfRef(item) && flattenedWidgetObjNums.has(item.objectNumber)) {
             changed = true;
             continue;
           }
+          const resolvedAnnot = Document.resolve(current, item);
+          if (resolvedAnnot !== undefined && isPdfDict(resolvedAnnot)) {
+            const subtypeObj = Document.resolve(current, resolvedAnnot.entries.get("Subtype"));
+            if (
+              subtypeObj !== undefined &&
+              isPdfName(subtypeObj) &&
+              subtypeObj.value === "Widget"
+            ) {
+              changed = true;
+              continue;
+            }
+          }
+          remaining.push(item);
         }
-        remaining.push(item);
+
+        if (changed) {
+          const nextPageEntries = new Map(pageObj.entries);
+          if (remaining.length === 0) {
+            nextPageEntries.delete("Annots");
+          } else {
+            nextPageEntries.set("Annots", pdfArray(remaining));
+          }
+          current = Document.setObject(current, pageRef, pdfDict(nextPageEntries));
+        }
       }
 
-      if (changed) {
-        const nextPageEntries = new Map(pageObj.entries);
-        if (remaining.length === 0) {
-          nextPageEntries.delete("Annots");
-        } else {
-          nextPageEntries.set("Annots", pdfArray(remaining));
-        }
-        current = Document.setObject(current, pageRef, pdfDict(nextPageEntries));
+      // Remove /AcroForm from the catalog
+      const catalog = Document.getCatalog(current);
+      if (catalog !== undefined) {
+        const nextCatalogEntries = new Map(catalog.entries);
+        nextCatalogEntries.delete("AcroForm");
+        current = Document.setObject(current, current.catalogRef, pdfDict(nextCatalogEntries));
       }
-    }
 
-    // Remove /AcroForm from the catalog
-    const catalog = Document.getCatalog(current);
-    if (catalog !== undefined) {
-      const nextCatalogEntries = new Map(catalog.entries);
-      nextCatalogEntries.delete("AcroForm");
-      current = Document.setObject(current, current.catalogRef, pdfDict(nextCatalogEntries));
-    }
-
-    return current;
-  });
+      return current;
+    }),
+);

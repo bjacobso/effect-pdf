@@ -1,29 +1,13 @@
 import { Effect, Function as Fn, ParseResult, Schema, type SchemaAST } from "effect";
 import { PdfFormError } from "./Diagnostic.js";
 import * as Document from "./Document.js";
-import {
-  isPdfArray,
-  isPdfDict,
-  isPdfHexString,
-  isPdfName,
-  isPdfNull,
-  isPdfNumber,
-  isPdfRef,
-  isPdfString,
-  pdfArray,
-  pdfBool,
-  pdfDict,
-  pdfName,
-  pdfString,
-  type PdfDict,
-  type PdfObject,
-  type PdfRef,
-} from "./Object.js";
+import * as Form from "./Form.js";
+import { isPdfDict, pdfDict, type PdfRef } from "./Object.js";
 
 /**
  * Backend interface for reading and writing raw AcroForm field values on a
- * `PdfDocument`. Allows `Schema.ts` to work standalone via the built-in
- * AcroForm backend or plug into an external form engine (such as `Form.ts`).
+ * `PdfDocument`. Allows `Schema.ts` to work via the default `Form.ts`-backed
+ * AcroForm backend or plug into a custom backend.
  */
 export interface FormDataBackend {
   readonly readValues: (
@@ -50,478 +34,22 @@ export interface FillFormOptions {
   readonly ignoreMissingFields?: boolean | undefined;
 }
 
-// PDF AcroForm field flags (ISO 32000-1 Table 226 & 228)
-const FLAG_RADIO = 1 << 15; // bit 16
-const FLAG_PUSHBUTTON = 1 << 16; // bit 17
-const FLAG_MULTISELECT = 1 << 21; // bit 22
-
-const decodePdfTextString = (obj: PdfObject | undefined): string | undefined => {
-  if (obj === undefined) {
-    return undefined;
-  }
-  if (isPdfString(obj)) {
-    const raw = obj.value;
-    if (raw.length >= 2 && raw.charCodeAt(0) === 0xfe && raw.charCodeAt(1) === 0xff) {
-      let decoded = "";
-      for (let i = 2; i + 1 < raw.length; i += 2) {
-        decoded += String.fromCharCode((raw.charCodeAt(i) << 8) | raw.charCodeAt(i + 1));
-      }
-      return decoded;
-    }
-    return raw;
-  }
-  if (isPdfHexString(obj)) {
-    const bytes = obj.bytes;
-    if (bytes.byteLength >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
-      let decoded = "";
-      for (let i = 2; i + 1 < bytes.byteLength; i += 2) {
-        decoded += String.fromCharCode(((bytes[i] ?? 0) << 8) | (bytes[i + 1] ?? 0));
-      }
-      return decoded;
-    }
-    let decoded = "";
-    for (let i = 0; i < bytes.byteLength; i++) {
-      decoded += String.fromCharCode(bytes[i] ?? 0);
-    }
-    return decoded;
-  }
-  return undefined;
-};
-
-interface CollectedField {
-  readonly name: string;
-  readonly fieldType: string | undefined;
-  readonly flags: number;
-  readonly ref: PdfRef | undefined;
-  readonly dict: PdfDict;
-  readonly widgetKids: ReadonlyArray<{ readonly ref: PdfRef | undefined; readonly dict: PdfDict }>;
-}
-
-const getAcroFormInfo = (
-  doc: Document.PdfDocument,
-): { readonly ref: PdfRef | undefined; readonly dict: PdfDict } | undefined => {
-  const catalog = Document.getCatalog(doc);
-  if (catalog === undefined) {
-    return undefined;
-  }
-  const entry = catalog.entries.get("AcroForm");
-  if (entry === undefined) {
-    return undefined;
-  }
-  const ref = isPdfRef(entry) ? entry : undefined;
-  const resolved = Document.resolve(doc, entry);
-  if (resolved === undefined || !isPdfDict(resolved)) {
-    return undefined;
-  }
-  return { ref, dict: resolved };
-};
-
-const collectAcroFormFields = (doc: Document.PdfDocument): ReadonlyArray<CollectedField> => {
-  const acroForm = getAcroFormInfo(doc);
-  if (acroForm === undefined) {
-    return [];
-  }
-  const fieldsObj = Document.resolve(doc, acroForm.dict.entries.get("Fields"));
-  if (fieldsObj === undefined || !isPdfArray(fieldsObj)) {
-    return [];
-  }
-
-  const results: Array<CollectedField> = [];
-  const visited = new Set<number>();
-
-  const walk = (
-    nodeRefOrObj: PdfObject,
-    parentName: string,
-    inheritedFT: string | undefined,
-    inheritedFf: number,
-  ): void => {
-    let ref: PdfRef | undefined;
-    if (isPdfRef(nodeRefOrObj)) {
-      if (visited.has(nodeRefOrObj.objectNumber)) {
-        return;
-      }
-      visited.add(nodeRefOrObj.objectNumber);
-      ref = nodeRefOrObj;
-    }
-
-    const resolved = Document.resolve(doc, nodeRefOrObj);
-    if (resolved === undefined || !isPdfDict(resolved)) {
-      return;
-    }
-
-    const partialName = decodePdfTextString(Document.resolve(doc, resolved.entries.get("T")));
-    const fullName =
-      partialName !== undefined && partialName.length > 0
-        ? parentName.length > 0
-          ? `${parentName}.${partialName}`
-          : partialName
-        : parentName;
-
-    const ftObj = Document.resolve(doc, resolved.entries.get("FT"));
-    const fieldType = ftObj !== undefined && isPdfName(ftObj) ? ftObj.value : inheritedFT;
-
-    const ffObj = Document.resolve(doc, resolved.entries.get("Ff"));
-    const flags = ffObj !== undefined && isPdfNumber(ffObj) ? ffObj.value : inheritedFf;
-
-    const kidsObj = Document.resolve(doc, resolved.entries.get("Kids"));
-    if (kidsObj !== undefined && isPdfArray(kidsObj) && kidsObj.items.length > 0) {
-      let hasNamedChild = false;
-      const widgetKids: Array<{ readonly ref: PdfRef | undefined; readonly dict: PdfDict }> = [];
-
-      for (const kid of kidsObj.items) {
-        const kidRef = isPdfRef(kid) ? kid : undefined;
-        const kidDict = Document.resolve(doc, kid);
-        if (kidDict === undefined || !isPdfDict(kidDict)) {
-          continue;
-        }
-        const kidT = decodePdfTextString(Document.resolve(doc, kidDict.entries.get("T")));
-        if (kidT !== undefined && kidT.length > 0) {
-          hasNamedChild = true;
-        } else {
-          widgetKids.push({ ref: kidRef, dict: kidDict });
-        }
-      }
-
-      if (hasNamedChild) {
-        for (const kid of kidsObj.items) {
-          walk(kid, fullName, fieldType, flags);
-        }
-        return;
-      }
-
-      if (fullName.length > 0) {
-        results.push({
-          name: fullName,
-          fieldType,
-          flags,
-          ref,
-          dict: resolved,
-          widgetKids,
-        });
-      }
-      return;
-    }
-
-    if (fullName.length > 0) {
-      results.push({
-        name: fullName,
-        fieldType,
-        flags,
-        ref,
-        dict: resolved,
-        widgetKids: [],
-      });
-    }
-  };
-
-  for (const item of fieldsObj.items) {
-    walk(item, "", undefined, 0);
-  }
-
-  return results;
-};
-
-const getNormalAppearanceKeys = (
-  doc: Document.PdfDocument,
-  dict: PdfDict,
-): ReadonlyArray<string> => {
-  const ap = Document.resolve(doc, dict.entries.get("AP"));
-  if (ap === undefined || !isPdfDict(ap)) {
-    return [];
-  }
-  const normal = Document.resolve(doc, ap.entries.get("N"));
-  if (normal === undefined || !isPdfDict(normal)) {
-    return [];
-  }
-  return Array.from(normal.entries.keys());
-};
-
-const findCheckboxOnState = (doc: Document.PdfDocument, field: CollectedField): string => {
-  for (const key of getNormalAppearanceKeys(doc, field.dict)) {
-    if (key !== "Off") {
-      return key;
-    }
-  }
-  for (const kid of field.widgetKids) {
-    for (const key of getNormalAppearanceKeys(doc, kid.dict)) {
-      if (key !== "Off") {
-        return key;
-      }
-    }
-  }
-  return "Yes";
-};
-
-const getFieldOptions = (doc: Document.PdfDocument, dict: PdfDict): ReadonlyArray<string> => {
-  const optObj = Document.resolve(doc, dict.entries.get("Opt"));
-  if (optObj === undefined || !isPdfArray(optObj)) {
-    return [];
-  }
-  const options: Array<string> = [];
-  for (const item of optObj.items) {
-    const resolved = Document.resolve(doc, item);
-    if (resolved !== undefined && isPdfArray(resolved) && resolved.items.length > 0) {
-      const exportVal = decodePdfTextString(Document.resolve(doc, resolved.items[0]));
-      if (exportVal !== undefined) {
-        options.push(exportVal);
-      }
-    } else {
-      const text = decodePdfTextString(resolved);
-      if (text !== undefined) {
-        options.push(text);
-      } else if (resolved !== undefined && isPdfName(resolved)) {
-        options.push(resolved.value);
-      }
-    }
-  }
-  return options;
-};
-
-const readFieldValue = (doc: Document.PdfDocument, field: CollectedField): unknown => {
-  const vObj = Document.resolve(doc, field.dict.entries.get("V"));
-
-  switch (field.fieldType) {
-    case "Tx": {
-      if (vObj === undefined || isPdfNull(vObj)) {
-        return undefined;
-      }
-      return decodePdfTextString(vObj);
-    }
-
-    case "Btn": {
-      if ((field.flags & FLAG_PUSHBUTTON) !== 0) {
-        return undefined;
-      }
-      if ((field.flags & FLAG_RADIO) !== 0) {
-        let rawState: string | undefined;
-        if (vObj !== undefined && isPdfName(vObj)) {
-          rawState = vObj.value === "Off" ? undefined : vObj.value;
-        } else {
-          for (const kid of field.widgetKids) {
-            const asObj = Document.resolve(doc, kid.dict.entries.get("AS"));
-            if (asObj !== undefined && isPdfName(asObj) && asObj.value !== "Off") {
-              rawState = asObj.value;
-              break;
-            }
-          }
-        }
-        if (rawState === undefined) {
-          return undefined;
-        }
-        const optValues = getFieldOptions(doc, field.dict);
-        if (optValues.length > 0 && /^\d+$/.test(rawState)) {
-          const idx = Number.parseInt(rawState, 10);
-          if (idx >= 0 && idx < optValues.length) {
-            return optValues[idx];
-          }
-        }
-        return rawState;
-      }
-      // Checkbox
-      if (vObj !== undefined && isPdfName(vObj)) {
-        return vObj.value !== "Off";
-      }
-      const fieldAs = Document.resolve(doc, field.dict.entries.get("AS"));
-      if (fieldAs !== undefined && isPdfName(fieldAs)) {
-        return fieldAs.value !== "Off";
-      }
-      for (const kid of field.widgetKids) {
-        const kidAs = Document.resolve(doc, kid.dict.entries.get("AS"));
-        if (kidAs !== undefined && isPdfName(kidAs)) {
-          return kidAs.value !== "Off";
-        }
-      }
-      return false;
-    }
-
-    case "Ch": {
-      const isMulti = (field.flags & FLAG_MULTISELECT) !== 0;
-      if (vObj === undefined || isPdfNull(vObj)) {
-        return undefined;
-      }
-      if (isPdfArray(vObj)) {
-        const values: Array<string> = [];
-        for (const item of vObj.items) {
-          const resolvedItem = Document.resolve(doc, item);
-          const text = decodePdfTextString(resolvedItem);
-          if (text !== undefined) {
-            values.push(text);
-          } else if (resolvedItem !== undefined && isPdfName(resolvedItem)) {
-            values.push(resolvedItem.value);
-          }
-        }
-        return values;
-      }
-      const single = isPdfName(vObj) ? vObj.value : decodePdfTextString(vObj);
-      if (single === undefined) {
-        return undefined;
-      }
-      return isMulti ? [single] : single;
-    }
-
-    default: {
-      if (vObj === undefined || isPdfNull(vObj)) {
-        return undefined;
-      }
-      if (isPdfName(vObj)) {
-        return vObj.value;
-      }
-      return decodePdfTextString(vObj);
-    }
-  }
-};
-
-const setNeedAppearances = (doc: Document.PdfDocument): Document.PdfDocument => {
-  const acroForm = getAcroFormInfo(doc);
-  if (acroForm === undefined) {
-    return doc;
-  }
-  const updatedEntries = new Map(acroForm.dict.entries);
-  updatedEntries.set("NeedAppearances", pdfBool(true));
-  const updatedAcroForm = pdfDict(updatedEntries);
-
-  if (acroForm.ref !== undefined) {
-    return Document.setObject(doc, acroForm.ref, updatedAcroForm);
-  }
-  const catalog = Document.getCatalog(doc);
-  if (catalog === undefined) {
-    return doc;
-  }
-  const catalogEntries = new Map(catalog.entries);
-  catalogEntries.set("AcroForm", updatedAcroForm);
-  return Document.setObject(doc, doc.catalogRef, pdfDict(catalogEntries));
-};
-
-const writeFieldValue = (
-  doc: Document.PdfDocument,
-  field: CollectedField,
-  value: unknown,
-): Effect.Effect<Document.PdfDocument, PdfFormError> =>
-  Effect.gen(function* () {
-    if (field.ref === undefined) {
-      return yield* Effect.fail(
-        new PdfFormError({
-          message: `Cannot update inline (non-indirect) AcroForm field "${field.name}"`,
-          fieldName: field.name,
-        }),
-      );
-    }
-
-    const currentObj = Document.resolve(doc, field.ref);
-    const currentDict = currentObj !== undefined && isPdfDict(currentObj) ? currentObj : field.dict;
-    const entries = new Map(currentDict.entries);
-    let nextDoc = doc;
-
-    switch (field.fieldType) {
-      case "Btn": {
-        if ((field.flags & FLAG_PUSHBUTTON) !== 0) {
-          return nextDoc;
-        }
-        if ((field.flags & FLAG_RADIO) !== 0) {
-          const selected =
-            value === undefined || value === null || value === ""
-              ? "Off"
-              : typeof value === "string"
-                ? value
-                : String(value);
-
-          let pdfStateName = selected;
-          if (selected !== "Off") {
-            const optValues = getFieldOptions(nextDoc, currentDict);
-            const optIdx = optValues.indexOf(selected);
-            if (optIdx !== -1) {
-              const idxName = String(optIdx);
-              const usesIndexedStates = field.widgetKids.some((kid) =>
-                getNormalAppearanceKeys(nextDoc, kid.dict).includes(idxName),
-              );
-              if (usesIndexedStates) {
-                pdfStateName = idxName;
-              }
-            }
-          }
-
-          entries.set("V", pdfName(pdfStateName));
-          nextDoc = Document.setObject(nextDoc, field.ref, pdfDict(entries));
-
-          for (const kid of field.widgetKids) {
-            if (kid.ref === undefined) {
-              continue;
-            }
-            const kidKeys = getNormalAppearanceKeys(nextDoc, kid.dict);
-            const kidMatches = pdfStateName !== "Off" && kidKeys.includes(pdfStateName);
-            const kidEntries = new Map(kid.dict.entries);
-            kidEntries.set("AS", pdfName(kidMatches ? pdfStateName : "Off"));
-            nextDoc = Document.setObject(nextDoc, kid.ref, pdfDict(kidEntries));
-          }
-          return nextDoc;
-        }
-
-        // Checkbox
-        if (value !== undefined && value !== null && typeof value !== "boolean") {
-          return yield* Effect.fail(
-            new PdfFormError({
-              message: `Checkbox field "${field.name}" expects a boolean value`,
-              fieldName: field.name,
-            }),
-          );
-        }
-        const checked = value === true;
-        const onState = findCheckboxOnState(nextDoc, field);
-        const stateName = pdfName(checked ? onState : "Off");
-        entries.set("V", stateName);
-        if (field.widgetKids.length === 0 || currentDict.entries.has("AS")) {
-          entries.set("AS", stateName);
-        }
-        nextDoc = Document.setObject(nextDoc, field.ref, pdfDict(entries));
-
-        for (const kid of field.widgetKids) {
-          if (kid.ref === undefined) {
-            continue;
-          }
-          const kidEntries = new Map(kid.dict.entries);
-          kidEntries.set("AS", stateName);
-          nextDoc = Document.setObject(nextDoc, kid.ref, pdfDict(kidEntries));
-        }
-        return nextDoc;
-      }
-
-      case "Ch": {
-        if (value === undefined || value === null) {
-          entries.delete("V");
-        } else if (Array.isArray(value)) {
-          entries.set("V", pdfArray(value.map((item) => pdfString(String(item)))));
-        } else {
-          entries.set("V", pdfString(String(value)));
-        }
-        return Document.setObject(nextDoc, field.ref, pdfDict(entries));
-      }
-
-      case "Tx":
-      default: {
-        if (value === undefined || value === null) {
-          entries.delete("V");
-        } else {
-          entries.set("V", pdfString(String(value)));
-        }
-        return Document.setObject(nextDoc, field.ref, pdfDict(entries));
-      }
-    }
-  });
-
 /**
- * Creates an AcroForm `FormDataBackend` that reads and writes `/AcroForm`
- * `/Fields` directly on a `PdfDocument`.
+ * Creates an AcroForm `FormDataBackend` backed by `Form.getFieldValues` and
+ * `Form.fillFields`, regenerating `/AP /N` appearance streams and respecting
+ * XFA-only and field validation rules.
  */
 export const makeAcroFormBackend = (options?: AcroFormBackendOptions): FormDataBackend => ({
   readValues: (doc) =>
-    Effect.sync(() => {
-      const fields = collectAcroFormFields(doc);
+    Effect.gen(function* () {
+      const fields = yield* Form.getFields(doc);
+      const rawValues = yield* Form.getFieldValues(doc);
       const record: Record<string, unknown> = {};
       for (const field of fields) {
-        if (field.fieldType === "Btn" && (field.flags & FLAG_PUSHBUTTON) !== 0) {
+        if (field._tag === "Button" || field._tag === "SignatureField") {
           continue;
         }
-        const val = readFieldValue(doc, field);
+        const val = rawValues[field.name];
         if (val !== undefined) {
           record[field.name] = val;
         }
@@ -536,27 +64,16 @@ export const makeAcroFormBackend = (options?: AcroFormBackendOptions): FormDataB
         return doc;
       }
 
-      const acroForm = getAcroFormInfo(doc);
-      if (acroForm === undefined) {
-        const hasDefinedValue = entries.some(([, v]) => v !== undefined);
-        if (!hasDefinedValue || options?.ignoreMissingFields === true) {
-          return doc;
-        }
-        return yield* Effect.fail(
-          new PdfFormError({
-            message: "Cannot fill form: document has no /AcroForm dictionary",
-          }),
-        );
-      }
-
-      const fields = collectAcroFormFields(doc);
-      const byName = new Map<string, CollectedField>();
-      for (const field of fields) {
+      // Trigger XFA-only detection and collect existing field metadata
+      const existingFields = yield* Form.getFields(doc);
+      const byName = new Map<string, Form.PdfFormField>();
+      for (const field of existingFields) {
         byName.set(field.name, field);
       }
 
-      let currentDoc = doc;
-      let wroteAny = false;
+      const toFill: Record<string, Form.FillFieldValue> = {};
+      const clearedTextRefs: Array<PdfRef> = [];
+      let hasFillEntries = false;
 
       for (const [name, value] of entries) {
         const field = byName.get(name);
@@ -571,16 +88,77 @@ export const makeAcroFormBackend = (options?: AcroFormBackendOptions): FormDataB
             }),
           );
         }
-        currentDoc = yield* writeFieldValue(currentDoc, field, value);
-        wroteAny = true;
+
+        if (field._tag === "Button") {
+          continue;
+        }
+
+        if (value === undefined || value === null) {
+          switch (field._tag) {
+            case "TextField":
+              toFill[name] = "";
+              clearedTextRefs.push(field.ref);
+              hasFillEntries = true;
+              break;
+            case "CheckBox":
+              toFill[name] = false;
+              hasFillEntries = true;
+              break;
+            case "OptionList":
+              toFill[name] = [];
+              hasFillEntries = true;
+              break;
+            default:
+              break;
+          }
+          continue;
+        }
+
+        if (field._tag === "CheckBox") {
+          if (typeof value !== "boolean") {
+            return yield* Effect.fail(
+              new PdfFormError({
+                message: `Checkbox field "${name}" expects a boolean value`,
+                fieldName: name,
+              }),
+            );
+          }
+          toFill[name] = value;
+          hasFillEntries = true;
+        } else if (field._tag === "OptionList") {
+          toFill[name] = Array.isArray(value) ? value.map((item) => String(item)) : [String(value)];
+          hasFillEntries = true;
+        } else {
+          toFill[name] = typeof value === "string" ? value : String(value);
+          hasFillEntries = true;
+        }
       }
 
-      return wroteAny ? setNeedAppearances(currentDoc) : currentDoc;
+      if (!hasFillEntries) {
+        return doc;
+      }
+
+      let updated = yield* Form.fillFields(doc, toFill);
+
+      // Remove /V on text fields explicitly cleared with undefined/null while
+      // keeping the empty /AP /N appearance stream generated by Form.fillFields.
+      for (const ref of clearedTextRefs) {
+        const obj = Document.resolve(updated, ref);
+        if (obj !== undefined && isPdfDict(obj) && obj.entries.has("V")) {
+          const nextEntries = new Map(obj.entries);
+          nextEntries.delete("V");
+          updated = Document.setObject(updated, ref, pdfDict(nextEntries));
+        }
+      }
+
+      return updated;
     }),
 });
 
 /**
- * Default standalone AcroForm backend operating directly on `PdfDocument`.
+ * Default AcroForm backend delegating to `Form.ts` (`Form.getFieldValues` /
+ * `Form.fillFields`) so filled fields automatically receive `/AP /N`
+ * appearance streams and AcroForm/XFA validation.
  */
 export const defaultAcroFormBackend: FormDataBackend = makeAcroFormBackend();
 

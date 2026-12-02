@@ -20,8 +20,10 @@ import {
   isPdfStream,
   pdfArray,
   pdfDict,
+  pdfHexString,
   pdfName,
   pdfNumber,
+  pdfStream,
   pdfString,
 } from "../src/Object.js";
 import * as Page from "../src/Page.js";
@@ -752,5 +754,224 @@ describe("AcroForm error handling (PdfFormError)", () => {
       }),
       "badRect",
     );
+  });
+});
+
+describe("AcroForm SignatureField and signed-document flatten guard", () => {
+  it("creates an unsigned SignatureField, reads it back, detects signed /V dict, and guards flatten", async () => {
+    const unsignedDoc = await Effect.runPromise(
+      pipe(
+        Document.create(),
+        Effect.flatMap(
+          Form.createTextField({
+            name: "signerLabel",
+            pageIndex: 0,
+            x: 50,
+            y: 700,
+            width: 180,
+            height: 24,
+            value: "Authorized Signer",
+          }),
+        ),
+        Effect.flatMap(
+          Form.createSignatureField({
+            name: "approvalSig",
+            pageIndex: 0,
+            x: 50,
+            y: 620,
+            width: 200,
+            height: 60,
+            required: true,
+          }),
+        ),
+      ),
+    );
+
+    expect(Form.hasSignatures(unsignedDoc)).toBe(false);
+
+    const fields = await Effect.runPromise(Form.getFields(unsignedDoc));
+    expect(fields).toHaveLength(2);
+
+    const sigField = await Effect.runPromise(Form.getSignatureField(unsignedDoc, "approvalSig"));
+    expect(sigField._tag).toBe("SignatureField");
+    expect(sigField.name).toBe("approvalSig");
+    expect(sigField.isSigned).toBe(false);
+    expect(sigField.required).toBe(true);
+    expect(sigField.readOnly).toBe(false);
+    expect(sigField.signerName).toBeUndefined();
+    expect(sigField.byteRange).toBeUndefined();
+    expect(sigField.contentsLength).toBeUndefined();
+
+    // Wrong field type and attempting to fill a signature field fail with PdfFormError
+    await expectFormError(Form.getSignatureField(unsignedDoc, "signerLabel"), "signerLabel");
+    await expectFormError(Form.fillFields(unsignedDoc, { approvalSig: "nope" }), "approvalSig");
+
+    // Unsigned signature field does NOT block flatten
+    const flattenedUnsigned = await Effect.runPromise(Form.flatten(unsignedDoc));
+    expect(await Effect.runPromise(Form.getFields(flattenedUnsigned))).toEqual([]);
+
+    // Save & reload unsigned signature field roundtrip
+    const savedUnsigned = await Effect.runPromise(Document.save(unsignedDoc));
+    const reloadedUnsigned = await Effect.runPromise(Document.load(savedUnsigned));
+    const reloadedSig = await Effect.runPromise(
+      Form.getSignatureField(reloadedUnsigned, "approvalSig"),
+    );
+    expect(reloadedSig.isSigned).toBe(false);
+    expect(Form.hasSignatures(reloadedUnsigned)).toBe(false);
+
+    // Attach a /V signature dictionary to make the field signed
+    const sigBytes = new Uint8Array([0x30, 0x82, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+    const [sigValRef, docWithSigObj] = Document.allocateObject(
+      unsignedDoc,
+      pdfDict([
+        ["Type", pdfName("Sig")],
+        ["Filter", pdfName("Adobe.PPKLite")],
+        ["SubFilter", pdfName("adbe.pkcs7.detached")],
+        ["Name", pdfString("Alice Signer")],
+        ["Reason", pdfString("Contract approval")],
+        ["Location", pdfString("San Francisco, CA")],
+        ["M", pdfString("D:20260401120000Z")],
+        ["ByteRange", pdfArray([pdfNumber(0), pdfNumber(100), pdfNumber(200), pdfNumber(300)])],
+        ["Contents", pdfHexString(sigBytes)],
+      ]),
+    );
+    const sigWidgetDict = Document.resolve(docWithSigObj, sigField.ref);
+    expect(sigWidgetDict !== undefined && isPdfDict(sigWidgetDict)).toBe(true);
+    const nextSigEntries = new Map((sigWidgetDict as ReturnType<typeof pdfDict>).entries);
+    nextSigEntries.set("V", sigValRef);
+    const signedDoc = Document.setObject(docWithSigObj, sigField.ref, pdfDict(nextSigEntries));
+
+    expect(Form.hasSignatures(signedDoc)).toBe(true);
+
+    const parsedSigned = await Effect.runPromise(Form.getSignatureField(signedDoc, "approvalSig"));
+    expect(parsedSigned).toMatchObject({
+      _tag: "SignatureField",
+      name: "approvalSig",
+      isSigned: true,
+      signerName: "Alice Signer",
+      reason: "Contract approval",
+      location: "San Francisco, CA",
+      signingTime: "D:20260401120000Z",
+      filter: "Adobe.PPKLite",
+      subFilter: "adbe.pkcs7.detached",
+      byteRange: [0, 100, 200, 300],
+      contentsLength: 8,
+      required: true,
+      readOnly: false,
+    });
+
+    // flatten rejects signed PDF by default
+    const flattenErr = await expectFormError(Form.flatten(signedDoc));
+    expect(flattenErr.message).toContain("digital signatures");
+    expect(flattenErr.message).toContain("allowSigned: true");
+
+    // flatten succeeds when { allowSigned: true } is explicitly passed (data-first & pipeable)
+    const flattenedSigned = await Effect.runPromise(Form.flatten(signedDoc, { allowSigned: true }));
+    expect(Form.hasSignatures(flattenedSigned)).toBe(false);
+    expect(await Effect.runPromise(Form.getFields(flattenedSigned))).toEqual([]);
+
+    const flattenedPipe = await Effect.runPromise(
+      pipe(signedDoc, Form.flatten({ allowSigned: true })),
+    );
+    expect(await Effect.runPromise(Form.getFields(flattenedPipe))).toEqual([]);
+  });
+});
+
+describe("AcroForm XFA-only detection", () => {
+  const buildXfaOnlyDoc = async (includeEmptyFieldsArray: boolean): Promise<Document.PdfDocument> =>
+    Effect.runPromise(
+      Effect.gen(function* () {
+        const base = yield* Document.create();
+        const xfaBytes = new TextEncoder().encode("<xdp:xdp/>");
+        const [xfaRef, d1] = Document.allocateObject(
+          base,
+          pdfStream(pdfDict([["Length", pdfNumber(xfaBytes.byteLength)]]), xfaBytes),
+        );
+        const acroEntries: Array<readonly [string, ReturnType<typeof pdfArray> | typeof xfaRef]> = [
+          ["XFA", xfaRef],
+        ];
+        if (includeEmptyFieldsArray) {
+          acroEntries.push(["Fields", pdfArray([])]);
+        }
+        const [acroRef, d2] = Document.allocateObject(d1, pdfDict(acroEntries));
+        const catalog = Document.getCatalog(d2)!;
+        const nextCatalog = new Map(catalog.entries);
+        nextCatalog.set("AcroForm", acroRef);
+        return Document.setObject(d2, d2.catalogRef, pdfDict(nextCatalog));
+      }),
+    );
+
+  it("fails with PdfFormError on XFA-only forms in getFields, fillFields, and flatten unless allowXfa is true", async () => {
+    const expectedMsg =
+      "XFA-only forms are not supported by AcroForm operations; use Xfa.readXfaData/fillXfaData or stripXfa";
+
+    for (const includeEmptyFields of [true, false]) {
+      const xfaDoc = await buildXfaOnlyDoc(includeEmptyFields);
+
+      const getErr = await expectFormError(Form.getFields(xfaDoc));
+      expect(getErr.message).toBe(expectedMsg);
+
+      const valuesErr = await expectFormError(Form.getFieldValues(xfaDoc));
+      expect(valuesErr.message).toBe(expectedMsg);
+
+      const fillErr = await expectFormError(Form.fillFields(xfaDoc, {}));
+      expect(fillErr.message).toBe(expectedMsg);
+
+      const flattenErr = await expectFormError(Form.flatten(xfaDoc));
+      expect(flattenErr.message).toBe(expectedMsg);
+
+      // Escape hatch { allowXfa: true }
+      expect(await Effect.runPromise(Form.getFields(xfaDoc, { allowXfa: true }))).toEqual([]);
+      expect(await Effect.runPromise(Form.getFieldValues(xfaDoc, { allowXfa: true }))).toEqual({});
+      const filled = await Effect.runPromise(Form.fillFields(xfaDoc, {}, { allowXfa: true }));
+      expect(filled).toBe(xfaDoc);
+      const flattened = await Effect.runPromise(Form.flatten(xfaDoc, { allowXfa: true }));
+      expect(Document.getCatalog(flattened)!.entries.has("AcroForm")).toBe(false);
+    }
+  });
+
+  it("allows hybrid AcroForm + XFA documents when /Fields is populated", async () => {
+    const docWithField = await Effect.runPromise(
+      pipe(
+        Document.create(),
+        Effect.flatMap(
+          Form.createTextField({
+            name: "hybridName",
+            pageIndex: 0,
+            x: 50,
+            y: 700,
+            width: 200,
+            height: 24,
+            value: "Initial",
+          }),
+        ),
+      ),
+    );
+
+    // Attach /XFA entry alongside the populated /Fields array
+    const xfaBytes = new TextEncoder().encode("<xdp:xdp/>");
+    const [xfaRef, d1] = Document.allocateObject(
+      docWithField,
+      pdfStream(pdfDict([["Length", pdfNumber(xfaBytes.byteLength)]]), xfaBytes),
+    );
+    const catalog = Document.getCatalog(d1)!;
+    const acroRef = catalog.entries.get("AcroForm")!;
+    expect(isPdfRef(acroRef)).toBe(true);
+    const acroDict = Document.resolve(d1, acroRef);
+    expect(acroDict !== undefined && isPdfDict(acroDict)).toBe(true);
+    const nextAcro = new Map((acroDict as ReturnType<typeof pdfDict>).entries);
+    nextAcro.set("XFA", xfaRef);
+    const hybridDoc = Document.setObject(d1, acroRef as typeof xfaRef, pdfDict(nextAcro));
+
+    const fields = await Effect.runPromise(Form.getFields(hybridDoc));
+    expect(fields).toHaveLength(1);
+    expect(fields[0]?.name).toBe("hybridName");
+
+    const filled = await Effect.runPromise(Form.fillFields(hybridDoc, { hybridName: "Updated" }));
+    const updatedField = await Effect.runPromise(Form.getTextField(filled, "hybridName"));
+    expect(updatedField.value).toBe("Updated");
+
+    const flattened = await Effect.runPromise(Form.flatten(filled));
+    expect(await Effect.runPromise(Form.getFields(flattened))).toEqual([]);
   });
 });
