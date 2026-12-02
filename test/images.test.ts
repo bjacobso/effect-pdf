@@ -1,4 +1,4 @@
-import { Effect, Either } from "effect";
+import { Effect, Result } from "effect";
 import { PDFDict, PDFDocument, PDFName, PDFRef, PDFStream } from "pdf-lib";
 import { describe, expect, it } from "vitest";
 import * as Codec from "../src/Codec.js";
@@ -720,31 +720,31 @@ describe("Image embedding", () => {
       const doc = await Effect.runPromise(Document.create());
 
       const badUnknown = await Effect.runPromise(
-        Effect.either(Image.embedImage(doc, new Uint8Array([0x00, 0x01, 0x02, 0x03]))),
+        Effect.result(Image.embedImage(doc, new Uint8Array([0x00, 0x01, 0x02, 0x03]))),
       );
-      expect(Either.isLeft(badUnknown)).toBe(true);
-      if (Either.isLeft(badUnknown)) {
-        expect(badUnknown.left._tag).toBe("PdfImageError");
+      expect(Result.isFailure(badUnknown)).toBe(true);
+      if (Result.isFailure(badUnknown)) {
+        expect(badUnknown.failure._tag).toBe("PdfImageError");
       }
 
       // Truncated JPEG (SOI only, missing SOF)
       const truncatedJpeg = await Effect.runPromise(
-        Effect.either(Image.embedJpeg(doc, new Uint8Array([0xff, 0xd8, 0xff, 0xd9]))),
+        Effect.result(Image.embedJpeg(doc, new Uint8Array([0xff, 0xd8, 0xff, 0xd9]))),
       );
-      expect(Either.isLeft(truncatedJpeg)).toBe(true);
-      if (Either.isLeft(truncatedJpeg)) {
-        expect(truncatedJpeg.left._tag).toBe("PdfImageError");
-        expect(truncatedJpeg.left.format).toBe("jpeg");
+      expect(Result.isFailure(truncatedJpeg)).toBe(true);
+      if (Result.isFailure(truncatedJpeg)) {
+        expect(truncatedJpeg.failure._tag).toBe("PdfImageError");
+        expect(truncatedJpeg.failure.format).toBe("jpeg");
       }
 
       // Malformed JPEG segment length
       const badSegJpeg = await Effect.runPromise(
-        Effect.either(Image.embedJpeg(doc, new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0xff]))),
+        Effect.result(Image.embedJpeg(doc, new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0xff]))),
       );
-      expect(Either.isLeft(badSegJpeg)).toBe(true);
-      if (Either.isLeft(badSegJpeg)) {
-        expect(badSegJpeg.left._tag).toBe("PdfImageError");
-        expect(badSegJpeg.left.format).toBe("jpeg");
+      expect(Result.isFailure(badSegJpeg)).toBe(true);
+      if (Result.isFailure(badSegJpeg)) {
+        expect(badSegJpeg.failure._tag).toBe("PdfImageError");
+        expect(badSegJpeg.failure.format).toBe("jpeg");
       }
 
       // Interlaced Adam7 PNG
@@ -757,25 +757,25 @@ describe("Image embedding", () => {
         rawScanlines: new Uint8Array(14),
       });
       const interlacedResult = await Effect.runPromise(
-        Effect.either(Image.embedPng(doc, interlacedPng)),
+        Effect.result(Image.embedPng(doc, interlacedPng)),
       );
-      expect(Either.isLeft(interlacedResult)).toBe(true);
-      if (Either.isLeft(interlacedResult)) {
-        expect(interlacedResult.left._tag).toBe("PdfImageError");
-        if (interlacedResult.left._tag === "PdfImageError") {
-          expect(interlacedResult.left.format).toBe("png");
+      expect(Result.isFailure(interlacedResult)).toBe(true);
+      if (Result.isFailure(interlacedResult)) {
+        expect(interlacedResult.failure._tag).toBe("PdfImageError");
+        if (interlacedResult.failure._tag === "PdfImageError") {
+          expect(interlacedResult.failure.format).toBe("png");
         }
       }
 
       // Truncated PNG signature
       const badPng = await Effect.runPromise(
-        Effect.either(Image.embedPng(doc, new Uint8Array([0x89, 0x50, 0x4e, 0x47]))),
+        Effect.result(Image.embedPng(doc, new Uint8Array([0x89, 0x50, 0x4e, 0x47]))),
       );
-      expect(Either.isLeft(badPng)).toBe(true);
-      if (Either.isLeft(badPng)) {
-        expect(badPng.left._tag).toBe("PdfImageError");
-        if (badPng.left._tag === "PdfImageError") {
-          expect(badPng.left.format).toBe("png");
+      expect(Result.isFailure(badPng)).toBe(true);
+      if (Result.isFailure(badPng)) {
+        expect(badPng.failure._tag).toBe("PdfImageError");
+        if (badPng.failure._tag === "PdfImageError") {
+          expect(badPng.failure.format).toBe("png");
         }
       }
     });

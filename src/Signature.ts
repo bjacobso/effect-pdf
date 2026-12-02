@@ -49,7 +49,9 @@ export interface PdfSignerService {
   readonly signatureAlgorithm: SignatureAlgorithm;
 }
 
-export class PdfSigner extends Context.Tag("effect-pdf/PdfSigner")<PdfSigner, PdfSignerService>() {
+export class PdfSigner extends Context.Service<PdfSigner, PdfSignerService>()(
+  "effect-pdf/PdfSigner",
+) {
   static readonly layer = (service: PdfSignerService): Layer.Layer<PdfSigner> =>
     Layer.succeed(PdfSigner, service);
 }
@@ -217,10 +219,10 @@ export const webCryptoVerifier: PdfSignatureVerifierService = {
     ),
 };
 
-export class PdfSignatureVerifier extends Context.Tag("effect-pdf/PdfSignatureVerifier")<
+export class PdfSignatureVerifier extends Context.Service<
   PdfSignatureVerifier,
   PdfSignatureVerifierService
->() {
+>()("effect-pdf/PdfSignatureVerifier") {
   static readonly WebCrypto: Layer.Layer<PdfSignatureVerifier> = Layer.succeed(
     PdfSignatureVerifier,
     webCryptoVerifier,
@@ -1293,9 +1295,9 @@ const verifySingleSignature = (
       };
     }
 
-    const cmsResult = yield* Effect.either(parseCmsSignedData(contentsBytes));
+    const cmsResult = yield* Effect.result(parseCmsSignedData(contentsBytes));
 
-    if (cmsResult._tag === "Left") {
+    if (cmsResult._tag === "Failure") {
       return {
         fieldName,
         valid: false,
@@ -1309,18 +1311,18 @@ const verifySingleSignature = (
         signingTime: dictSigningTime,
         subFilter,
         byteRange,
-        error: cmsResult.left.message,
+        error: cmsResult.failure.message,
       };
     }
 
-    const cms = cmsResult.right;
+    const cms = cmsResult.success;
     const signerCommonName = cms.signerCertificate.commonName ?? dictName;
     const signingTime = cms.signingTime ?? dictSigningTime;
 
     const signedBytes = concatBytes(pdfBytes.subarray(b0, b0 + b1), pdfBytes.subarray(b2, b2 + b3));
 
-    const digestEither = yield* Effect.either(computeDigest(cms.digestAlgorithm, signedBytes));
-    if (digestEither._tag === "Left") {
+    const digestResult = yield* Effect.result(computeDigest(cms.digestAlgorithm, signedBytes));
+    if (digestResult._tag === "Failure") {
       return {
         fieldName,
         valid: false,
@@ -1334,10 +1336,10 @@ const verifySingleSignature = (
         signingTime,
         subFilter,
         byteRange,
-        error: digestEither.left.message,
+        error: digestResult.failure.message,
       };
     }
-    const computedDigest = digestEither.right;
+    const computedDigest = digestResult.success;
 
     const integrityValid =
       cms.signedAttrsSetDer !== undefined
@@ -1345,7 +1347,7 @@ const verifySingleSignature = (
         : true;
 
     const verifyPayload = cms.signedAttrsSetDer ?? signedBytes;
-    const sigVerifyEither = yield* Effect.either(
+    const sigVerifyResult = yield* Effect.result(
       verifier.verify({
         payload: verifyPayload,
         signature: cms.signature,
@@ -1355,7 +1357,7 @@ const verifySingleSignature = (
       }),
     );
 
-    if (sigVerifyEither._tag === "Left") {
+    if (sigVerifyResult._tag === "Failure") {
       return {
         fieldName,
         valid: false,
@@ -1369,11 +1371,11 @@ const verifySingleSignature = (
         signingTime,
         subFilter,
         byteRange,
-        error: sigVerifyEither.left.message,
+        error: sigVerifyResult.failure.message,
       };
     }
 
-    const signatureValid = sigVerifyEither.right;
+    const signatureValid = sigVerifyResult.success;
     const valid = integrityValid && signatureValid && coversWholeDocument;
 
     let error: string | undefined;

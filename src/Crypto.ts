@@ -400,7 +400,9 @@ export const webCryptoService: PdfCryptoService = {
   randomBytes: webRandomBytes,
 };
 
-export class PdfCrypto extends Context.Tag("effect-pdf/PdfCrypto")<PdfCrypto, PdfCryptoService>() {
+export class PdfCrypto extends Context.Service<PdfCrypto, PdfCryptoService>()(
+  "effect-pdf/PdfCrypto",
+) {
   static readonly WebCrypto: Layer.Layer<PdfCrypto> = Layer.succeed(PdfCrypto, webCryptoService);
 
   static readonly Default: Layer.Layer<PdfCrypto> = PdfCrypto.WebCrypto;

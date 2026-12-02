@@ -1050,10 +1050,9 @@ export const defaultFontProvider: FontProviderService = {
   embedFont,
 };
 
-export class FontProvider extends Context.Tag("effect-pdf/FontProvider")<
-  FontProvider,
-  FontProviderService
->() {
+export class FontProvider extends Context.Service<FontProvider, FontProviderService>()(
+  "effect-pdf/FontProvider",
+) {
   static readonly Default: Layer.Layer<FontProvider> = Layer.succeed(
     FontProvider,
     defaultFontProvider,

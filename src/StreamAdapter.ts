@@ -1,15 +1,4 @@
-import {
-  Chunk,
-  Cause,
-  Effect,
-  Exit,
-  Fiber,
-  Function as Fn,
-  Option,
-  Runtime,
-  Scope,
-  Stream,
-} from "effect";
+import { Cause, Context, Effect, Exit, Fiber, Function as Fn, Option, Scope, Stream } from "effect";
 import * as Codec from "./Codec.js";
 import {
   PdfCompressionError,
@@ -43,8 +32,7 @@ export interface SaveStreamOptions {
   readonly id?: readonly [Uint8Array, Uint8Array] | undefined;
 }
 
-const isStream = (value: unknown): value is Stream.Stream<unknown, unknown, unknown> =>
-  typeof value === "object" && value !== null && Stream.StreamTypeId in value;
+const isStream = Stream.isStream;
 
 const resolveChunkSize = (chunkSize: number | undefined): number => {
   if (chunkSize === undefined || !Number.isFinite(chunkSize)) {
@@ -146,14 +134,14 @@ const collectIndirectObjects = (doc: Document.PdfDocument): Array<Writer.Indirec
 };
 
 const sliceBytesStream = (bytes: Uint8Array, chunkSize: number): Stream.Stream<Uint8Array> =>
-  Stream.unfoldEffect(0, (offset) =>
-    Effect.sync(() => {
+  Stream.unfold(0, (offset) =>
+    Effect.sync((): readonly [Uint8Array, number] | undefined => {
       if (offset >= bytes.byteLength) {
-        return Option.none<readonly [Uint8Array, number]>();
+        return undefined;
       }
       const nextOffset = Math.min(offset + chunkSize, bytes.byteLength);
       const chunk = bytes.slice(offset, nextOffset);
-      return Option.some([chunk, nextOffset] as const);
+      return [chunk, nextOffset] as const;
     }),
   );
 
@@ -226,80 +214,78 @@ const saveClassicStream = (
       return out;
     };
 
-    return Stream.unfoldEffect(undefined as undefined, () =>
-      Effect.suspend(() => {
-        while (queuedBytes < chunkSize && phase !== "done") {
-          if (phase === "header") {
-            enqueueAscii(`%PDF-${version}\n`);
-            // Binary comment marker (ISO 32000-1 §7.5.2)
-            enqueue(new Uint8Array([0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
-            phase = "objects";
-          } else if (phase === "objects") {
-            if (objectIndex < sortedObjects.length) {
-              const item = sortedObjects[objectIndex]!;
-              objectIndex += 1;
-              const offset = cursor;
-              enqueueAscii(`${item.objectNumber} ${item.generation} obj\n`);
-              enqueue(Writer.serializeObject(item.object));
-              enqueueAscii("\nendobj\n");
-              xrefEntries.push({
-                objectNumber: item.objectNumber,
-                offset,
-                generation: item.generation,
-                inUse: true,
-              });
-              if (item.objectNumber > maxObjectNumber) {
-                maxObjectNumber = item.objectNumber;
+    return Stream.unfold(undefined as undefined, () =>
+      Effect.suspend(
+        (): Effect.Effect<readonly [Uint8Array, undefined] | undefined, PdfLimitError> => {
+          while (queuedBytes < chunkSize && phase !== "done") {
+            if (phase === "header") {
+              enqueueAscii(`%PDF-${version}\n`);
+              // Binary comment marker (ISO 32000-1 §7.5.2)
+              enqueue(new Uint8Array([0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]));
+              phase = "objects";
+            } else if (phase === "objects") {
+              if (objectIndex < sortedObjects.length) {
+                const item = sortedObjects[objectIndex]!;
+                objectIndex += 1;
+                const offset = cursor;
+                enqueueAscii(`${item.objectNumber} ${item.generation} obj\n`);
+                enqueue(Writer.serializeObject(item.object));
+                enqueueAscii("\nendobj\n");
+                xrefEntries.push({
+                  objectNumber: item.objectNumber,
+                  offset,
+                  generation: item.generation,
+                  inUse: true,
+                });
+                if (item.objectNumber > maxObjectNumber) {
+                  maxObjectNumber = item.objectNumber;
+                }
+              } else {
+                phase = "trailer";
               }
             } else {
-              phase = "trailer";
-            }
-          } else {
-            const xrefOffset = cursor;
-            const subsections = groupSubsections(xrefEntries);
-            enqueueAscii("xref\n");
-            for (const sub of subsections) {
-              enqueueAscii(`${sub.start} ${sub.entries.length}\n`);
-              for (const entry of sub.entries) {
-                enqueueAscii(formatClassicXrefEntry(entry));
+              const xrefOffset = cursor;
+              const subsections = groupSubsections(xrefEntries);
+              enqueueAscii("xref\n");
+              for (const sub of subsections) {
+                enqueueAscii(`${sub.start} ${sub.entries.length}\n`);
+                for (const entry of sub.entries) {
+                  enqueueAscii(formatClassicXrefEntry(entry));
+                }
               }
+
+              const trailer = buildTrailerDict({
+                size: maxObjectNumber + 1,
+                rootRef: doc.catalogRef,
+                infoRef: doc.infoRef,
+                id: options?.id,
+              });
+              enqueueAscii("trailer\n");
+              enqueue(Writer.serializeObject(trailer));
+              enqueueAscii(`\nstartxref\n${xrefOffset}\n%%EOF\n`);
+              phase = "done";
             }
 
-            const trailer = buildTrailerDict({
-              size: maxObjectNumber + 1,
-              rootRef: doc.catalogRef,
-              infoRef: doc.infoRef,
-              id: options?.id,
-            });
-            enqueueAscii("trailer\n");
-            enqueue(Writer.serializeObject(trailer));
-            enqueueAscii(`\nstartxref\n${xrefOffset}\n%%EOF\n`);
-            phase = "done";
+            if (cursor > limits.maxBytes) {
+              return Limits.checkMaxBytes(cursor, limits).pipe(Effect.as(undefined));
+            }
           }
 
-          if (cursor > limits.maxBytes) {
-            return Limits.checkMaxBytes(cursor, limits).pipe(
-              Effect.as(Option.none<readonly [Uint8Array, undefined]>()),
-            );
+          if (queuedBytes === 0) {
+            return Effect.succeed(undefined);
           }
-        }
 
-        if (queuedBytes === 0) {
-          return Effect.succeed(Option.none<readonly [Uint8Array, undefined]>());
-        }
+          const takeSize = Math.min(chunkSize, queuedBytes);
+          const nextTotal = emittedBytes + takeSize;
+          if (nextTotal > limits.maxBytes) {
+            return Limits.checkMaxBytes(nextTotal, limits).pipe(Effect.as(undefined));
+          }
 
-        const takeSize = Math.min(chunkSize, queuedBytes);
-        const nextTotal = emittedBytes + takeSize;
-        if (nextTotal > limits.maxBytes) {
-          return Limits.checkMaxBytes(nextTotal, limits).pipe(
-            Effect.as(Option.none<readonly [Uint8Array, undefined]>()),
-          );
-        }
-
-        const chunk = dequeueChunk(takeSize);
-        emittedBytes = nextTotal;
-        return Effect.succeed(Option.some([chunk, undefined] as const));
-      }),
+          const chunk = dequeueChunk(takeSize);
+          emittedBytes = nextTotal;
+          return Effect.succeed([chunk, undefined] as const);
+        },
+      ),
     );
   });
 
@@ -356,15 +342,15 @@ export const saveStream: {
     ),
 );
 
-const toReadableStreamWithRuntime = <E, R>(
+const toReadableStreamWithContext = <E, R>(
   stream: Stream.Stream<Uint8Array, E, R>,
-  runtime: Runtime.Runtime<R>,
+  context: Context.Context<R>,
 ): ReadableStream<Uint8Array> => {
-  let scope: Scope.CloseableScope | undefined = undefined;
-  let pullEffect: Effect.Effect<Chunk.Chunk<Uint8Array>, Option.Option<E>, R> | undefined =
-    undefined;
-  let activeFiber: Fiber.RuntimeFiber<Chunk.Chunk<Uint8Array>, Option.Option<E>> | undefined =
-    undefined;
+  const runPromise = Effect.runPromiseWith(context);
+  const runFork = Effect.runForkWith(context);
+  let scope: Scope.Closeable | undefined = undefined;
+  let pullEffect: Effect.Effect<ReadonlyArray<Uint8Array>, E | Cause.Done> | undefined = undefined;
+  let activeFiber: Fiber.Fiber<ReadonlyArray<Uint8Array>, E | Cause.Done> | undefined = undefined;
   let buffered: Array<Uint8Array> = [];
   let bufferedIndex = 0;
   let closed = false;
@@ -380,10 +366,10 @@ const toReadableStreamWithRuntime = <E, R>(
     bufferedIndex = 0;
 
     if (fiber !== undefined) {
-      await Runtime.runPromise(runtime)(Effect.asVoid(Fiber.interrupt(fiber)));
+      await runPromise(Effect.asVoid(Fiber.interrupt(fiber)));
     }
     if (currentScope !== undefined) {
-      await Runtime.runPromise(runtime)(Scope.close(currentScope, Exit.void));
+      await runPromise(Scope.close(currentScope, Exit.void));
     }
   };
 
@@ -417,15 +403,13 @@ const toReadableStreamWithRuntime = <E, R>(
 
         try {
           if (scope === undefined || pullEffect === undefined) {
-            const createdScope = await Runtime.runPromise(runtime)(Scope.make());
+            const createdScope = await runPromise(Scope.make());
             if (closed) {
-              await Runtime.runPromise(runtime)(Scope.close(createdScope, Exit.void));
+              await runPromise(Scope.close(createdScope, Exit.void));
               return;
             }
             scope = createdScope;
-            pullEffect = await Runtime.runPromise(runtime)(
-              Scope.extend(Stream.toPull(stream), createdScope),
-            );
+            pullEffect = await runPromise(Stream.toPull(stream).pipe(Scope.provide(createdScope)));
             if (closed) {
               await cleanup();
               return;
@@ -437,9 +421,9 @@ const toReadableStreamWithRuntime = <E, R>(
               return;
             }
 
-            const fiber = Runtime.runFork(runtime)(pullEffect);
+            const fiber = runFork(pullEffect);
             activeFiber = fiber;
-            const exit = await Runtime.runPromise(runtime)(Fiber.await(fiber));
+            const exit = await runPromise(Fiber.await(fiber));
             if (activeFiber === fiber) {
               activeFiber = undefined;
             }
@@ -449,8 +433,7 @@ const toReadableStreamWithRuntime = <E, R>(
             }
 
             if (Exit.isSuccess(exit)) {
-              const items = Chunk.toReadonlyArray(exit.value);
-              for (const item of items) {
+              for (const item of exit.value) {
                 if (item.byteLength > 0) {
                   buffered.push(item);
                 }
@@ -463,17 +446,17 @@ const toReadableStreamWithRuntime = <E, R>(
               continue;
             }
 
-            const failure = Cause.failureOption(exit.cause);
+            const failure = Cause.findErrorOption(exit.cause);
             await cleanup();
             if (Option.isSome(failure)) {
-              if (Option.isNone(failure.value)) {
+              if (Cause.isDone(failure.value)) {
                 controller.close();
                 return;
               }
-              controller.error(failure.value.value);
+              controller.error(failure.value);
               return;
             }
-            if (Cause.isInterruptedOnly(exit.cause)) {
+            if (Cause.hasInterruptsOnly(exit.cause)) {
               return;
             }
             controller.error(Cause.squash(exit.cause));
@@ -494,17 +477,17 @@ const toReadableStreamWithRuntime = <E, R>(
 
 export const toReadableStream = <E>(
   stream: Stream.Stream<Uint8Array, E>,
-): ReadableStream<Uint8Array> => toReadableStreamWithRuntime(stream, Runtime.defaultRuntime);
+): ReadableStream<Uint8Array> => toReadableStreamWithContext(stream, Context.empty());
 
 export const toReadableStreamEffect = <E, R>(
   stream: Stream.Stream<Uint8Array, E, R>,
 ): Effect.Effect<ReadableStream<Uint8Array>, never, R> =>
-  Effect.map(Effect.runtime<R>(), (runtime) => toReadableStreamWithRuntime(stream, runtime));
+  Effect.map(Effect.context<R>(), (context) => toReadableStreamWithContext(stream, context));
 
 export const fromReadableStream = (
   readable: ReadableStream<Uint8Array>,
 ): Stream.Stream<Uint8Array, PdfParseError> =>
-  Stream.unwrapScoped(
+  Stream.unwrap(
     Effect.acquireRelease(
       Effect.try({
         try: () => readable.getReader(),
@@ -530,20 +513,18 @@ export const fromReadableStream = (
         }),
     ).pipe(
       Effect.map((reader) =>
-        Stream.repeatEffectOption(
+        Stream.fromEffectRepeat(
           Effect.tryPromise({
             try: () => reader.read(),
             catch: (cause) =>
-              Option.some(
-                new PdfParseError({
-                  message: `Failed to read from ReadableStream: ${cause instanceof Error ? cause.message : String(cause)}`,
-                  cause,
-                }),
-              ),
+              new PdfParseError({
+                message: `Failed to read from ReadableStream: ${cause instanceof Error ? cause.message : String(cause)}`,
+                cause,
+              }),
           }).pipe(
             Effect.flatMap((result) =>
               result.done
-                ? Effect.fail(Option.none())
+                ? Effect.fail(Cause.Done())
                 : Effect.succeed(
                     result.value instanceof Uint8Array
                       ? new Uint8Array(

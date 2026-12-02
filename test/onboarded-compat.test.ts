@@ -423,9 +423,9 @@ describe("Wave 2 onboarded-compat: multi-widget addWidget, fontSize, truncation,
 
     // Without truncate, exceeding maxLength fails
     const failResult = await Effect.runPromise(
-      Effect.either(Form.setText(doc, "ssn", "123456789012")),
+      Effect.result(Form.setText(doc, "ssn", "123456789012")),
     );
-    expect(failResult._tag).toBe("Left");
+    expect(failResult._tag).toBe("Failure");
 
     // With truncate: true and fontSize: 9, truncates and updates /DA on field + both widgets
     const updated = await Effect.runPromise(
@@ -761,11 +761,11 @@ describe("Wave 2 onboarded-compat: SignPdfOptions.contactInfo & makeNodePemSigne
       certificateDer: new Uint8Array([0x30, 0x00]),
     });
     const result = await Effect.runPromise(
-      Effect.either(badSigner.sign(new Uint8Array([1, 2, 3]))),
+      Effect.result(badSigner.sign(new Uint8Array([1, 2, 3]))),
     );
-    expect(result._tag).toBe("Left");
-    if (result._tag === "Left") {
-      expect(result.left._tag).toBe("PdfSignatureError");
+    expect(result._tag).toBe("Failure");
+    if (result._tag === "Failure") {
+      expect(result.failure._tag).toBe("PdfSignatureError");
     }
   });
 });

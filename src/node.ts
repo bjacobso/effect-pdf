@@ -1,19 +1,7 @@
 import * as nodeCrypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import { Readable } from "node:stream";
-import {
-  Cause,
-  Chunk,
-  Data,
-  Effect,
-  Exit,
-  Fiber,
-  Layer,
-  Option,
-  Runtime,
-  Scope,
-  Stream,
-} from "effect";
+import { Cause, Data, Effect, Exit, Fiber, Layer, Option, Scope, Stream } from "effect";
 import { PdfCrypto, type PdfCryptoService } from "./Crypto.js";
 import { PdfEncryptedError, PdfParseError, PdfSignatureError } from "./Diagnostic.js";
 import type * as Document from "./Document.js";
@@ -71,11 +59,9 @@ export const toNodeReadable = <E>(
   stream: Stream.Stream<Uint8Array, E>,
   options?: NodeReadableOptions,
 ): Readable => {
-  const runtime = Runtime.defaultRuntime;
-  let scope: Scope.CloseableScope | undefined = undefined;
-  let pullEffect: Effect.Effect<Chunk.Chunk<Uint8Array>, Option.Option<E>> | undefined = undefined;
-  let activeFiber: Fiber.RuntimeFiber<Chunk.Chunk<Uint8Array>, Option.Option<E>> | undefined =
-    undefined;
+  let scope: Scope.Closeable | undefined = undefined;
+  let pullEffect: Effect.Effect<ReadonlyArray<Uint8Array>, E | Cause.Done> | undefined = undefined;
+  let activeFiber: Fiber.Fiber<ReadonlyArray<Uint8Array>, E | Cause.Done> | undefined = undefined;
   let buffered: Array<Uint8Array> = [];
   let bufferedIndex = 0;
   let pulling = false;
@@ -97,10 +83,10 @@ export const toNodeReadable = <E>(
 
     cleanupPromise = (async () => {
       if (fiber !== undefined) {
-        await Runtime.runPromise(runtime)(Effect.asVoid(Fiber.interrupt(fiber)));
+        await Effect.runPromise(Effect.asVoid(Fiber.interrupt(fiber)));
       }
       if (currentScope !== undefined) {
-        await Runtime.runPromise(runtime)(Scope.close(currentScope, Exit.void));
+        await Effect.runPromise(Scope.close(currentScope, Exit.void));
       }
     })();
 
@@ -139,14 +125,14 @@ export const toNodeReadable = <E>(
       void (async () => {
         try {
           if (scope === undefined || pullEffect === undefined) {
-            const createdScope = await Runtime.runPromise(runtime)(Scope.make());
+            const createdScope = await Effect.runPromise(Scope.make());
             if (closed) {
-              await Runtime.runPromise(runtime)(Scope.close(createdScope, Exit.void));
+              await Effect.runPromise(Scope.close(createdScope, Exit.void));
               return;
             }
             scope = createdScope;
-            pullEffect = await Runtime.runPromise(runtime)(
-              Scope.extend(Stream.toPull(stream), createdScope),
+            pullEffect = await Effect.runPromise(
+              Stream.toPull(stream).pipe(Scope.provide(createdScope)),
             );
             if (closed) {
               await cleanup();
@@ -159,9 +145,9 @@ export const toNodeReadable = <E>(
               return;
             }
 
-            const fiber = Runtime.runFork(runtime)(pullEffect);
+            const fiber = Effect.runFork(pullEffect);
             activeFiber = fiber;
-            const exit = await Runtime.runPromise(runtime)(Fiber.await(fiber));
+            const exit = await Effect.runPromise(Fiber.await(fiber));
             if (activeFiber === fiber) {
               activeFiber = undefined;
             }
@@ -171,8 +157,7 @@ export const toNodeReadable = <E>(
             }
 
             if (Exit.isSuccess(exit)) {
-              const items = Chunk.toReadonlyArray(exit.value);
-              for (const item of items) {
+              for (const item of exit.value) {
                 if (item.byteLength > 0) {
                   buffered.push(item);
                 }
@@ -186,19 +171,19 @@ export const toNodeReadable = <E>(
               continue;
             }
 
-            const failure = Cause.failureOption(exit.cause);
+            const failure = Cause.findErrorOption(exit.cause);
             await cleanup();
             pulling = false;
             if (Option.isSome(failure)) {
-              if (Option.isNone(failure.value)) {
+              if (Cause.isDone(failure.value)) {
                 readable.push(null);
                 return;
               }
-              const err = failure.value.value;
+              const err = failure.value;
               readable.destroy(err instanceof Error ? err : new Error(String(err)));
               return;
             }
-            if (Cause.isInterruptedOnly(exit.cause)) {
+            if (Cause.hasInterruptsOnly(exit.cause)) {
               return;
             }
             const squashed = Cause.squash(exit.cause);
@@ -231,7 +216,7 @@ export const toNodeReadable = <E>(
 };
 
 export const fromNodeReadable = (readable: Readable): Stream.Stream<Uint8Array, PdfParseError> =>
-  Stream.unwrapScoped(
+  Stream.unwrap(
     Effect.acquireRelease(
       Effect.sync(() => ({
         iterator: readable[Symbol.asyncIterator](),
@@ -252,21 +237,19 @@ export const fromNodeReadable = (readable: Readable): Stream.Stream<Uint8Array, 
         }),
     ).pipe(
       Effect.map((state) =>
-        Stream.repeatEffectOption(
+        Stream.fromEffectRepeat(
           Effect.tryPromise({
             try: () => state.iterator.next(),
             catch: (cause) =>
-              Option.some(
-                new PdfParseError({
-                  message: `Failed to read from Node Readable stream: ${cause instanceof Error ? cause.message : String(cause)}`,
-                  cause,
-                }),
-              ),
+              new PdfParseError({
+                message: `Failed to read from Node Readable stream: ${cause instanceof Error ? cause.message : String(cause)}`,
+                cause,
+              }),
           }).pipe(
-            Effect.flatMap((result) => {
+            Effect.flatMap((result): Effect.Effect<Uint8Array, PdfParseError | Cause.Done> => {
               if (result.done) {
                 state.finished = true;
-                return Effect.fail(Option.none());
+                return Effect.fail(Cause.Done());
               }
               const value: unknown = result.value;
               if (value instanceof Uint8Array) {
@@ -278,12 +261,10 @@ export const fromNodeReadable = (readable: Readable): Stream.Stream<Uint8Array, 
                 return Effect.succeed(textEncoder.encode(value));
               }
               return Effect.fail(
-                Option.some(
-                  new PdfParseError({
-                    message: "Unsupported chunk type from Node Readable stream",
-                    cause: value,
-                  }),
-                ),
+                new PdfParseError({
+                  message: "Unsupported chunk type from Node Readable stream",
+                  cause: value,
+                }),
               );
             }),
           ),

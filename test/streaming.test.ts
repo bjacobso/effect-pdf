@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { Readable } from "node:stream";
-import { Chunk, Deferred, Effect, Fiber, Option, Stream } from "effect";
+import { Deferred, Effect, Fiber, Stream } from "effect";
 import { PDFDocument } from "pdf-lib";
 import { rolldown } from "rolldown";
 import { describe, expect, it } from "vitest";
@@ -61,9 +61,7 @@ describe("StreamAdapter.saveStream", () => {
     const doc = await Effect.runPromise(makeSampleDoc(3));
     const expected = await Effect.runPromise(Document.save(doc));
 
-    const chunks = await Effect.runPromise(
-      Stream.runCollect(saveStream(doc)).pipe(Effect.map(Chunk.toReadonlyArray)),
-    );
+    const chunks = await Effect.runPromise(Stream.runCollect(saveStream(doc)));
     expect(chunks.length).toBeGreaterThanOrEqual(1);
     for (const chunk of chunks) {
       expect(chunk.byteLength).toBeGreaterThan(0);
@@ -88,9 +86,7 @@ describe("StreamAdapter.saveStream", () => {
     const expected = await Effect.runPromise(Document.save(doc));
 
     const stream = doc.pipe(saveStream({ chunkSize: 64 }));
-    const chunks = await Effect.runPromise(
-      Stream.runCollect(stream).pipe(Effect.map(Chunk.toReadonlyArray)),
-    );
+    const chunks = await Effect.runPromise(Stream.runCollect(stream));
 
     expect(chunks.length).toBeGreaterThan(5);
     for (let i = 0; i < chunks.length; i++) {
@@ -117,9 +113,7 @@ describe("StreamAdapter.saveStream", () => {
     const expected = await Effect.runPromise(Document.save(doc, { useObjectStreams: true }));
 
     const smallChunks = await Effect.runPromise(
-      Stream.runCollect(saveStream(doc, { useObjectStreams: true, chunkSize: 64 })).pipe(
-        Effect.map(Chunk.toReadonlyArray),
-      ),
+      Stream.runCollect(saveStream(doc, { useObjectStreams: true, chunkSize: 64 })),
     );
     expect(smallChunks.length).toBeGreaterThan(2);
     for (const chunk of smallChunks) {
@@ -165,7 +159,6 @@ describe("backpressure and interruption", () => {
         ),
         Stream.take(2),
         Stream.runCollect,
-        Effect.map(Chunk.toReadonlyArray),
       ),
     );
 
@@ -187,7 +180,7 @@ describe("backpressure and interruption", () => {
         const fiber = yield* saveStream(largeDoc, { chunkSize: 64 }).pipe(
           Stream.mapEffect((chunk) =>
             Deferred.succeed(firstChunkSeen, undefined).pipe(
-              Effect.zipRight(Effect.sleep("50 millis")),
+              Effect.andThen(Effect.sleep("50 millis")),
               Effect.as(chunk),
             ),
           ),
@@ -197,11 +190,12 @@ describe("backpressure and interruption", () => {
             }),
           ),
           Stream.runDrain,
-          Effect.fork,
+          Effect.forkChild,
         );
 
         yield* Deferred.await(firstChunkSeen);
-        return yield* Fiber.interrupt(fiber);
+        yield* Fiber.interrupt(fiber);
+        return yield* Fiber.await(fiber);
       }),
     );
 
@@ -250,10 +244,10 @@ describe("maxBytes limit enforcement", () => {
 
   it("enforces maxBytes in collectBytes and short-circuits upstream", async () => {
     let pulled = 0;
-    const source = Stream.unfoldEffect(0, (i) =>
+    const source = Stream.unfold(0, (i) =>
       Effect.sync(() => {
         pulled += 1;
-        return Option.some([new Uint8Array(64).fill(i), i + 1] as const);
+        return [new Uint8Array(64).fill(i), i + 1] as const;
       }),
     );
 
@@ -296,10 +290,10 @@ describe("Web ReadableStream adapters", () => {
     let pulled = 0;
     let finalized = false;
 
-    const effectStream = Stream.unfoldEffect(0, (i) =>
+    const effectStream = Stream.unfold(0, (i) =>
       Effect.sync(() => {
         pulled += 1;
-        return Option.some([new Uint8Array([i & 0xff]), i + 1] as const);
+        return [new Uint8Array([i & 0xff]), i + 1] as const;
       }),
     ).pipe(
       Stream.ensuring(
@@ -344,11 +338,7 @@ describe("Web ReadableStream adapters", () => {
     });
 
     const taken = await Effect.runPromise(
-      fromReadableStream(webStream).pipe(
-        Stream.take(2),
-        Stream.runCollect,
-        Effect.map(Chunk.toReadonlyArray),
-      ),
+      fromReadableStream(webStream).pipe(Stream.take(2), Stream.runCollect),
     );
 
     expect(taken.length).toBe(2);
@@ -400,10 +390,10 @@ describe("Node Readable adapters", () => {
     let pulled = 0;
     let finalized = false;
 
-    const effectStream = Stream.unfoldEffect(0, (i) =>
+    const effectStream = Stream.unfold(0, (i) =>
       Effect.sync(() => {
         pulled += 1;
-        return Option.some([new Uint8Array(64).fill(i & 0xff), i + 1] as const);
+        return [new Uint8Array(64).fill(i & 0xff), i + 1] as const;
       }),
     ).pipe(
       Stream.ensuring(
@@ -457,11 +447,7 @@ describe("Node Readable adapters", () => {
     });
 
     const taken = await Effect.runPromise(
-      fromNodeReadable(nodeStream).pipe(
-        Stream.take(2),
-        Stream.runCollect,
-        Effect.map(Chunk.toReadonlyArray),
-      ),
+      fromNodeReadable(nodeStream).pipe(Stream.take(2), Stream.runCollect),
     );
 
     expect(taken.length).toBe(2);

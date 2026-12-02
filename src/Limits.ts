@@ -30,10 +30,9 @@ export const resolveLimits = (overrides?: Partial<PdfLimits>): PdfLimits => ({
   maxInflationRatio: overrides?.maxInflationRatio ?? DEFAULT_PDF_LIMITS.maxInflationRatio,
 });
 
-export class PdfLimitsService extends Context.Tag("effect-pdf/PdfLimitsService")<
-  PdfLimitsService,
-  PdfLimits
->() {
+export class PdfLimitsService extends Context.Service<PdfLimitsService, PdfLimits>()(
+  "effect-pdf/PdfLimitsService",
+) {
   static readonly Default: Layer.Layer<PdfLimitsService> = Layer.succeed(
     PdfLimitsService,
     DEFAULT_PDF_LIMITS,

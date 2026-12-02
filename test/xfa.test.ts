@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { Effect, Exit } from "effect";
+import { Cause, Effect, Exit, Option } from "effect";
 import { rolldown } from "rolldown";
 import { describe, expect, it } from "vitest";
 import * as Codec from "../src/Codec.js";
@@ -260,16 +260,21 @@ describe("Xfa", () => {
       const getExit = await Effect.runPromiseExit(Xfa.getXfaPacket(doc, "nonexistent"));
       expect(Exit.isFailure(getExit)).toBe(true);
       if (Exit.isFailure(getExit)) {
-        expect(getExit.cause._tag).toBe("Fail");
-        if (getExit.cause._tag === "Fail") {
-          expect(getExit.cause.error._tag).toBe("PdfFormError");
+        const err = Cause.findErrorOption(getExit.cause);
+        expect(Option.isSome(err)).toBe(true);
+        if (Option.isSome(err)) {
+          expect(err.value._tag).toBe("PdfFormError");
         }
       }
 
       const setExit = await Effect.runPromiseExit(Xfa.setXfaPacket(doc, "nonexistent", "<x/>"));
       expect(Exit.isFailure(setExit)).toBe(true);
-      if (Exit.isFailure(setExit) && setExit.cause._tag === "Fail") {
-        expect(setExit.cause.error._tag).toBe("PdfFormError");
+      if (Exit.isFailure(setExit)) {
+        const err = Cause.findErrorOption(setExit.cause);
+        expect(Option.isSome(err)).toBe(true);
+        if (Option.isSome(err)) {
+          expect(err.value._tag).toBe("PdfFormError");
+        }
       }
     });
 
@@ -418,14 +423,22 @@ describe("Xfa", () => {
         const doc = await Effect.runPromise(buildMultiPacketXfaDoc({ datasetsXml: badXml }));
         const readExit = await Effect.runPromiseExit(Xfa.readXfaData(doc));
         expect(Exit.isFailure(readExit)).toBe(true);
-        if (Exit.isFailure(readExit) && readExit.cause._tag === "Fail") {
-          expect(readExit.cause.error._tag).toBe("PdfFormError");
+        if (Exit.isFailure(readExit)) {
+          const err = Cause.findErrorOption(readExit.cause);
+          expect(Option.isSome(err)).toBe(true);
+          if (Option.isSome(err)) {
+            expect(err.value._tag).toBe("PdfFormError");
+          }
         }
 
         const fillExit = await Effect.runPromiseExit(Xfa.fillXfaData(doc, { name: "Bob" }));
         expect(Exit.isFailure(fillExit)).toBe(true);
-        if (Exit.isFailure(fillExit) && fillExit.cause._tag === "Fail") {
-          expect(fillExit.cause.error._tag).toBe("PdfFormError");
+        if (Exit.isFailure(fillExit)) {
+          const err = Cause.findErrorOption(fillExit.cause);
+          expect(Option.isSome(err)).toBe(true);
+          if (Option.isSome(err)) {
+            expect(err.value._tag).toBe("PdfFormError");
+          }
         }
       }
 
@@ -437,16 +450,24 @@ describe("Xfa", () => {
       );
       const noDataExit = await Effect.runPromiseExit(Xfa.readXfaData(noDataDoc));
       expect(Exit.isFailure(noDataExit)).toBe(true);
-      if (Exit.isFailure(noDataExit) && noDataExit.cause._tag === "Fail") {
-        expect(noDataExit.cause.error._tag).toBe("PdfFormError");
+      if (Exit.isFailure(noDataExit)) {
+        const err = Cause.findErrorOption(noDataExit.cause);
+        expect(Option.isSome(err)).toBe(true);
+        if (Option.isSome(err)) {
+          expect(err.value._tag).toBe("PdfFormError");
+        }
       }
 
       // Document without XFA at all
       const plainDoc = await Effect.runPromise(Document.create());
       const plainExit = await Effect.runPromiseExit(Xfa.readXfaData(plainDoc));
       expect(Exit.isFailure(plainExit)).toBe(true);
-      if (Exit.isFailure(plainExit) && plainExit.cause._tag === "Fail") {
-        expect(plainExit.cause.error._tag).toBe("PdfFormError");
+      if (Exit.isFailure(plainExit)) {
+        const err = Cause.findErrorOption(plainExit.cause);
+        expect(Option.isSome(err)).toBe(true);
+        if (Option.isSome(err)) {
+          expect(err.value._tag).toBe("PdfFormError");
+        }
       }
     });
   });

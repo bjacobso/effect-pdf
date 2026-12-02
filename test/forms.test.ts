@@ -1,4 +1,4 @@
-import { Effect, Exit, pipe } from "effect";
+import { Cause, Effect, Exit, Option, pipe } from "effect";
 import {
   PDFButton,
   PDFCheckBox,
@@ -37,7 +37,7 @@ const expectFormError = async <A>(
   const exit = await Effect.runPromiseExit(effect);
   expect(Exit.isFailure(exit)).toBe(true);
   if (Exit.isFailure(exit)) {
-    const err = exit.cause._tag === "Fail" ? exit.cause.error : undefined;
+    const err = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
     expect(err).toBeInstanceOf(PdfFormError);
     if (expectedFieldName !== undefined && err instanceof PdfFormError) {
       expect(err.fieldName).toBe(expectedFieldName);

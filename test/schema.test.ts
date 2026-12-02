@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { Effect, ParseResult, Schema } from "effect";
+import { Effect, Schema } from "effect";
 import { PDFDocument } from "pdf-lib";
 import { rolldown } from "rolldown";
 import { describe, expect, it } from "vitest";
@@ -65,14 +65,16 @@ const buildSampleAcroFormPdf = async (): Promise<Uint8Array> => {
 };
 
 const ApplicationSchema = Schema.Struct({
-  fullName: PdfSchema.PdfTextField.pipe(Schema.minLength(2)),
-  age: PdfSchema.PdfNumberField.pipe(Schema.int(), Schema.between(18, 120)),
+  fullName: PdfSchema.PdfTextField.pipe(Schema.check(Schema.isMinLength(2))),
+  age: PdfSchema.PdfNumberField.pipe(
+    Schema.check(Schema.isInt(), Schema.isBetween({ minimum: 18, maximum: 120 })),
+  ),
   startDate: PdfSchema.PdfDateField,
   notes: PdfSchema.PdfOptionalField(PdfSchema.PdfTextField),
   agree: PdfSchema.PdfCheckbox,
-  country: Schema.Literal("USA", "UK", "Canada"),
-  plan: Schema.Literal("Basic", "Pro"),
-  tags: Schema.Array(Schema.Literal("effect", "pdf", "typescript")),
+  country: Schema.Literals(["USA", "UK", "Canada"]),
+  plan: Schema.Literals(["Basic", "Pro"]),
+  tags: Schema.Array(Schema.Literals(["effect", "pdf", "typescript"])),
 });
 
 describe("Schema (AcroForm decode & fill)", () => {
@@ -271,7 +273,7 @@ describe("Schema (AcroForm decode & fill)", () => {
     expect(missingErr._tag).toBe("PdfFormError");
     expect(missingErr.fieldName).toBe("nonExistentRequired");
     expect(missingErr.message).toContain("nonExistentRequired");
-    expect(ParseResult.isParseError(missingErr.cause)).toBe(true);
+    expect(Schema.isSchemaError(missingErr.cause)).toBe(true);
 
     // 2. Invalid type during decode (expecting number from non-numeric text field)
     const BadTypeSchema = Schema.Struct({
@@ -281,7 +283,7 @@ describe("Schema (AcroForm decode & fill)", () => {
     const typeErr = await Effect.runPromise(Effect.flip(PdfSchema.decodeForm(doc, BadTypeSchema)));
     expect(typeErr._tag).toBe("PdfFormError");
     expect(typeErr.fieldName).toBe("fullName");
-    expect(ParseResult.isParseError(typeErr.cause)).toBe(true);
+    expect(Schema.isSchemaError(typeErr.cause)).toBe(true);
 
     // 3. Failed refinement during fillForm (age out of range)
     const refinementErr = await Effect.runPromise(
@@ -301,7 +303,7 @@ describe("Schema (AcroForm decode & fill)", () => {
     expect(refinementErr._tag).toBe("PdfFormError");
     expect(refinementErr.fieldName).toBe("age");
     expect(refinementErr.message).toContain("age");
-    expect(ParseResult.isParseError(refinementErr.cause)).toBe(true);
+    expect(Schema.isSchemaError(refinementErr.cause)).toBe(true);
 
     // 4. Filling a field that does not exist in the PDF fails with PdfFormError
     const unknownFieldErr = await Effect.runPromise(
@@ -317,8 +319,8 @@ describe("Schema (AcroForm decode & fill)", () => {
 
   it("validates standalone data via validateFormData", async () => {
     const SimpleSchema = Schema.Struct({
-      email: PdfSchema.PdfTextField.pipe(Schema.pattern(/^[^@]+@[^@]+\.[^@]+$/)),
-      count: PdfSchema.PdfNumberField.pipe(Schema.positive()),
+      email: PdfSchema.PdfTextField.pipe(Schema.check(Schema.isPattern(/^[^@]+@[^@]+\.[^@]+$/))),
+      count: PdfSchema.PdfNumberField.pipe(Schema.check(Schema.isGreaterThan(0))),
     });
 
     const valid = await Effect.runPromise(
@@ -331,7 +333,7 @@ describe("Schema (AcroForm decode & fill)", () => {
     );
     expect(invalidErr._tag).toBe("PdfFormError");
     expect(invalidErr.fieldName).toBe("email");
-    expect(ParseResult.isParseError(invalidErr.cause)).toBe(true);
+    expect(Schema.isSchemaError(invalidErr.cause)).toBe(true);
   });
 
   it("supports custom FormDataBackend injection", async () => {

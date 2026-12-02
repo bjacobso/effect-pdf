@@ -259,11 +259,15 @@ describe("PDF digital signatures (signPdf & verifySignatures)", () => {
     const { keyPair, certificateDer } = await generateEcdsaKeyAndCert("P-256", "Clock Signer");
 
     const fixedTimestampMs = Date.UTC(2026, 2, 14, 9, 26, 53);
-    const fixedClock = Clock.make();
-    const customClockLayer = Layer.setClock({
-      ...fixedClock,
+    const fixedTimestampNs = BigInt(fixedTimestampMs) * 1_000_000n;
+    const customClockLayer = Layer.succeed(Clock.Clock, {
+      currentTimeMillisUnsafe: () => fixedTimestampMs,
       currentTimeMillis: Effect.succeed(fixedTimestampMs),
-      unsafeCurrentTimeMillis: () => fixedTimestampMs,
+      currentTimeNanosUnsafe: () => fixedTimestampNs,
+      currentTimeNanos: Effect.succeed(fixedTimestampNs),
+      monotonicTimeNanosUnsafe: () => fixedTimestampNs,
+      monotonicTimeNanos: Effect.succeed(fixedTimestampNs),
+      sleep: () => Effect.void,
     });
 
     const signedPdf = await Effect.runPromise(
@@ -476,11 +480,11 @@ describe("PDF digital signatures (signPdf & verifySignatures)", () => {
   it("rejects CMS SignedData with signedAttrs missing messageDigest and returns typed PdfSignatureError from parseCmsSignedData", async () => {
     // parseCmsSignedData returns typed PdfSignatureError on malformed input
     const badExit = await Effect.runPromise(
-      Effect.either(Signature.parseCmsSignedData(new Uint8Array([0x01, 0x02]))),
+      Effect.result(Signature.parseCmsSignedData(new Uint8Array([0x01, 0x02]))),
     );
-    expect(badExit._tag).toBe("Left");
-    if (badExit._tag === "Left") {
-      expect(badExit.left._tag).toBe("PdfSignatureError");
+    expect(badExit._tag).toBe("Failure");
+    if (badExit._tag === "Failure") {
+      expect(badExit.failure._tag).toBe("PdfSignatureError");
     }
 
     // Build a PDF signed with a CMS whose signedAttrs omits messageDigest (RFC 5652 §5.3 violation)

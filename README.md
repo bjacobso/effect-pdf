@@ -108,7 +108,7 @@ const program = Effect.gen(function* () {
     height: 18,
   });
 
-  // Validated fill + typed decode (maps ParseError to PdfFormError)
+  // Validated fill + typed decode (maps SchemaError to PdfFormError)
   const filled = yield* Schema.fillForm(doc3, ApplicationSchema, {
     applicantName: "Ada Lovelace",
     age: 36,

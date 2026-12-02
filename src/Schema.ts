@@ -1,4 +1,11 @@
-import { Effect, Function as Fn, ParseResult, Schema, type SchemaAST } from "effect";
+import {
+  Effect,
+  Function as Fn,
+  Schema,
+  type SchemaAST,
+  SchemaGetter,
+  type SchemaIssue,
+} from "effect";
 import { PdfFormError } from "./Diagnostic.js";
 import * as Document from "./Document.js";
 import * as Form from "./Form.js";
@@ -162,21 +169,16 @@ export const makeAcroFormBackend = (options?: AcroFormBackendOptions): FormDataB
  */
 export const defaultAcroFormBackend: FormDataBackend = makeAcroFormBackend();
 
-const extractFieldNameFromIssue = (issue: ParseResult.ParseIssue): string | undefined => {
+const extractFieldNameFromIssue = (issue: SchemaIssue.Issue): string | undefined => {
   switch (issue._tag) {
     case "Pointer": {
-      if (typeof issue.path === "string") {
-        return issue.path;
-      }
-      if (Array.isArray(issue.path) && typeof issue.path[0] === "string") {
+      if (typeof issue.path[0] === "string") {
         return issue.path[0];
       }
       return extractFieldNameFromIssue(issue.issue);
     }
-    case "Composite": {
-      if ("_tag" in issue.issues) {
-        return extractFieldNameFromIssue(issue.issues);
-      }
+    case "Composite":
+    case "AnyOf": {
       for (const child of issue.issues) {
         const found = extractFieldNameFromIssue(child);
         if (found !== undefined) {
@@ -185,16 +187,16 @@ const extractFieldNameFromIssue = (issue: ParseResult.ParseIssue): string | unde
       }
       return undefined;
     }
-    case "Refinement":
-    case "Transformation":
+    case "Filter":
+    case "Encoding":
       return extractFieldNameFromIssue(issue.issue);
     default:
       return undefined;
   }
 };
 
-const parseErrorToFormError = (operation: string, error: ParseResult.ParseError): PdfFormError => {
-  const formatted = ParseResult.TreeFormatter.formatErrorSync(error);
+const parseErrorToFormError = (operation: string, error: Schema.SchemaError): PdfFormError => {
+  const formatted = error.message;
   const fieldName = extractFieldNameFromIssue(error.issue);
   return new PdfFormError({
     message: `Form ${operation} failed:\n${formatted}`,
@@ -208,26 +210,26 @@ const parseErrorToFormError = (operation: string, error: ParseResult.ParseError)
  * them using an `Effect.Schema`.
  */
 export const decodeForm: {
-  <A, I, R>(
-    schema: Schema.Schema<A, I, R>,
+  <S extends Schema.Top>(
+    schema: S,
     options?: DecodeFormOptions,
-  ): (self: Document.PdfDocument) => Effect.Effect<A, PdfFormError, R>;
-  <A, I, R>(
+  ): (self: Document.PdfDocument) => Effect.Effect<S["Type"], PdfFormError, S["DecodingServices"]>;
+  <S extends Schema.Top>(
     self: Document.PdfDocument,
-    schema: Schema.Schema<A, I, R>,
+    schema: S,
     options?: DecodeFormOptions,
-  ): Effect.Effect<A, PdfFormError, R>;
+  ): Effect.Effect<S["Type"], PdfFormError, S["DecodingServices"]>;
 } = Fn.dual(
   (args) => Document.isPdfDocument(args[0]),
-  <A, I, R>(
+  <S extends Schema.Top>(
     self: Document.PdfDocument,
-    schema: Schema.Schema<A, I, R>,
+    schema: S,
     options?: DecodeFormOptions,
-  ): Effect.Effect<A, PdfFormError, R> =>
+  ): Effect.Effect<S["Type"], PdfFormError, S["DecodingServices"]> =>
     Effect.gen(function* () {
       const backend = options?.backend ?? defaultAcroFormBackend;
       const rawValues = yield* backend.readValues(self);
-      return yield* Schema.decodeUnknown(schema)(rawValues, options?.parseOptions).pipe(
+      return yield* Schema.decodeUnknownEffect(schema)(rawValues, options?.parseOptions).pipe(
         Effect.mapError((err) => parseErrorToFormError("decoding", err)),
       );
     }),
@@ -238,27 +240,29 @@ export const decodeForm: {
  * encoded field values into the `PdfDocument`'s AcroForm fields.
  */
 export const fillForm: {
-  <A, I, R>(
-    schema: Schema.Schema<A, I, R>,
-    data: A,
+  <S extends Schema.Top>(
+    schema: S,
+    data: S["Type"],
     options?: FillFormOptions,
-  ): (self: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError, R>;
-  <A, I, R>(
+  ): (
     self: Document.PdfDocument,
-    schema: Schema.Schema<A, I, R>,
-    data: A,
+  ) => Effect.Effect<Document.PdfDocument, PdfFormError, S["EncodingServices"]>;
+  <S extends Schema.Top>(
+    self: Document.PdfDocument,
+    schema: S,
+    data: S["Type"],
     options?: FillFormOptions,
-  ): Effect.Effect<Document.PdfDocument, PdfFormError, R>;
+  ): Effect.Effect<Document.PdfDocument, PdfFormError, S["EncodingServices"]>;
 } = Fn.dual(
   (args) => Document.isPdfDocument(args[0]),
-  <A, I, R>(
+  <S extends Schema.Top>(
     self: Document.PdfDocument,
-    schema: Schema.Schema<A, I, R>,
-    data: A,
+    schema: S,
+    data: S["Type"],
     options?: FillFormOptions,
-  ): Effect.Effect<Document.PdfDocument, PdfFormError, R> =>
+  ): Effect.Effect<Document.PdfDocument, PdfFormError, S["EncodingServices"]> =>
     Effect.gen(function* () {
-      const encoded = yield* Schema.encode(schema)(data, options?.parseOptions).pipe(
+      const encoded = yield* Schema.encodeEffect(schema)(data, options?.parseOptions).pipe(
         Effect.mapError((err) => parseErrorToFormError("encoding", err)),
       );
 
@@ -281,68 +285,64 @@ export const fillForm: {
 );
 
 /**
- * Validates `data` against an `Effect.Schema`, mapping `ParseError` to a typed
+ * Validates `data` against an `Effect.Schema`, mapping `SchemaError` to a typed
  * `PdfFormError`.
  */
-export const validateFormData = <A, I, R>(
-  schema: Schema.Schema<A, I, R>,
+export const validateFormData = <S extends Schema.Top>(
+  schema: S,
   data: unknown,
   parseOptions?: SchemaAST.ParseOptions,
-): Effect.Effect<A, PdfFormError, R> =>
-  Schema.validate(schema)(data, parseOptions).pipe(
+): Effect.Effect<S["Type"], PdfFormError, S["DecodingServices"]> =>
+  Schema.decodeUnknownEffect(Schema.toType(schema))(data, parseOptions).pipe(
     Effect.mapError((err) => parseErrorToFormError("validation", err)),
-  );
+  ) as Effect.Effect<S["Type"], PdfFormError, S["DecodingServices"]>;
 
 /**
  * Schema for a PDF AcroForm checkbox (`boolean`).
  */
-export const PdfCheckbox: Schema.Schema<boolean, boolean> = Schema.Boolean.annotations({
-  identifier: "PdfCheckbox",
-});
+export const PdfCheckbox: Schema.Boolean = Schema.Boolean.pipe(
+  Schema.annotate({
+    identifier: "PdfCheckbox",
+  }),
+);
 
 /**
  * Schema for a PDF AcroForm text field (`string`).
  */
-export const PdfTextField: Schema.Schema<string, string> = Schema.String.annotations({
-  identifier: "PdfTextField",
-});
+export const PdfTextField: Schema.String = Schema.String.pipe(
+  Schema.annotate({
+    identifier: "PdfTextField",
+  }),
+);
 
 /**
  * Schema for a PDF AcroForm numeric text field (parses string <-> number).
  */
-export const PdfNumberField: Schema.Schema<number, string> = Schema.NumberFromString.annotations({
-  identifier: "PdfNumberField",
-});
+export const PdfNumberField: Schema.FiniteFromString = Schema.FiniteFromString.pipe(
+  Schema.annotate({
+    identifier: "PdfNumberField",
+  }),
+);
 
 /**
  * Schema for a PDF AcroForm ISO date text field (parses ISO string <-> Date).
  */
-export const PdfDateField: Schema.Schema<Date, string> = Schema.DateFromString.annotations({
-  identifier: "PdfDateField",
-});
+export const PdfDateField: Schema.DateFromString = Schema.DateFromString.pipe(
+  Schema.annotate({
+    identifier: "PdfDateField",
+  }),
+);
 
 /**
  * Combinator for an optional PDF form field that treats both `undefined`
  * (missing `/V`) and empty string `""` as `undefined`.
  */
-export const PdfOptionalField = <A, I, R>(schema: Schema.Schema<A, I, R>) => {
-  const from = Schema.Union(Schema.Literal(""), Schema.Undefined, Schema.encodedSchema(schema));
-  const to = Schema.Union(Schema.Undefined, Schema.typeSchema(schema));
-  return Schema.optional(
-    Schema.transformOrFail(from, to, {
-      strict: true,
-      decode: (input, options) => {
-        if (input === undefined || input === "") {
-          return ParseResult.succeed(undefined);
-        }
-        return ParseResult.decodeUnknown(schema)(input, options);
-      },
-      encode: (value, options) => {
-        if (value === undefined) {
-          return ParseResult.succeed(undefined);
-        }
-        return ParseResult.encodeUnknown(schema)(value, options);
-      },
-    }),
+export const PdfOptionalField = <S extends Schema.Top>(schema: S) =>
+  Schema.optionalKey(
+    Schema.Union([Schema.Literal(""), Schema.Undefined, Schema.toEncoded(schema)]).pipe(
+      Schema.decodeTo(Schema.UndefinedOr(schema), {
+        decode: SchemaGetter.transform((input) => (input === "" ? undefined : input)),
+        encode: SchemaGetter.transform((value) => value),
+      }),
+    ),
   );
-};
