@@ -15,8 +15,13 @@ import {
   Stream,
 } from "effect";
 import { PdfCrypto, type PdfCryptoService } from "./Crypto.js";
-import { PdfEncryptedError, PdfParseError } from "./Diagnostic.js";
+import { PdfEncryptedError, PdfParseError, PdfSignatureError } from "./Diagnostic.js";
 import type * as Document from "./Document.js";
+import type {
+  PdfSignerService,
+  SignatureAlgorithm,
+  SignatureDigestAlgorithm,
+} from "./Signature.js";
 import { saveStream, type SaveStreamOptions } from "./StreamAdapter.js";
 
 const textEncoder = new TextEncoder();
@@ -505,3 +510,91 @@ export const nodeCryptoService: PdfCryptoService = {
 };
 
 export const NodeCryptoLive: Layer.Layer<PdfCrypto> = Layer.succeed(PdfCrypto, nodeCryptoService);
+
+// ---------------------------------------------------------------------------
+// Node PEM Signer (node:crypto backed PdfSignerService)
+// ---------------------------------------------------------------------------
+
+export interface NodePemSignerOptions {
+  readonly privateKeyPem: string | Uint8Array;
+  readonly certificateDer: Uint8Array;
+  readonly certificateChain?: ReadonlyArray<Uint8Array> | undefined;
+  readonly passphrase?: string | undefined;
+  readonly digestAlgorithm?: SignatureDigestAlgorithm | undefined;
+  readonly signatureAlgorithm?: SignatureAlgorithm | undefined;
+}
+
+const toNodeDigestName = (algorithm: SignatureDigestAlgorithm): "SHA256" | "SHA384" | "SHA512" => {
+  switch (algorithm) {
+    case "SHA-256":
+      return "SHA256";
+    case "SHA-384":
+      return "SHA384";
+    case "SHA-512":
+      return "SHA512";
+  }
+};
+
+export const makeNodePemSigner = (options: NodePemSignerOptions): PdfSignerService => {
+  const digestAlgorithm: SignatureDigestAlgorithm = options.digestAlgorithm ?? "SHA-256";
+  const nodeDigest = toNodeDigestName(digestAlgorithm);
+
+  let keyObject: nodeCrypto.KeyObject | undefined;
+  let keyLoadError: unknown;
+
+  try {
+    const keyInput =
+      typeof options.privateKeyPem === "string"
+        ? options.privateKeyPem
+        : Buffer.from(
+            options.privateKeyPem.buffer,
+            options.privateKeyPem.byteOffset,
+            options.privateKeyPem.byteLength,
+          );
+    keyObject = nodeCrypto.createPrivateKey({
+      key: keyInput,
+      format: "pem",
+      ...(options.passphrase !== undefined ? { passphrase: options.passphrase } : {}),
+    });
+  } catch (err) {
+    keyLoadError = err;
+  }
+
+  const detectedSignatureAlgorithm: SignatureAlgorithm =
+    keyObject?.asymmetricKeyType === "ec" ? "ECDSA" : "RSASSA-PKCS1-v1_5";
+  const signatureAlgorithm: SignatureAlgorithm =
+    options.signatureAlgorithm ?? detectedSignatureAlgorithm;
+
+  return {
+    certificateDer: new Uint8Array(options.certificateDer),
+    ...(options.certificateChain !== undefined
+      ? { certificateChain: options.certificateChain.map((cert) => new Uint8Array(cert)) }
+      : {}),
+    digestAlgorithm,
+    signatureAlgorithm,
+    sign: (payload) => {
+      if (keyObject === undefined) {
+        return Effect.fail(
+          new PdfSignatureError({
+            message: `Failed to load PEM private key: ${keyLoadError instanceof Error ? keyLoadError.message : String(keyLoadError)}`,
+            cause: keyLoadError,
+          }),
+        );
+      }
+      const key = keyObject;
+      return Effect.try({
+        try: () => {
+          const signer = nodeCrypto.createSign(nodeDigest);
+          signer.update(payload);
+          signer.end();
+          return toUint8Array(signer.sign(key));
+        },
+        catch: (cause) =>
+          new PdfSignatureError({
+            message: `Node PEM signing failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+            cause,
+          }),
+      });
+    },
+  };
+};

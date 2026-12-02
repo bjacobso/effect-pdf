@@ -1,5 +1,5 @@
 import { Effect, Function as Fn } from "effect";
-import { formatNumber } from "./Color.js";
+import { formatNumber, type PdfColor } from "./Color.js";
 import { PdfFormError } from "./Diagnostic.js";
 import * as Document from "./Document.js";
 import { KAPPA } from "./Draw.js";
@@ -47,6 +47,19 @@ const ANNOT_FLAG_PRINT = 1 << 2; // Bit 3 = 4
 // Public Field Model
 // ---------------------------------------------------------------------------
 
+export interface FormWidget {
+  readonly ref: PdfRef;
+  readonly rect?: readonly [number, number, number, number] | undefined;
+  readonly pageIndex?: number | undefined;
+  readonly pageRef?: PdfRef | undefined;
+  readonly rotation?: number | undefined;
+  readonly da?: string | undefined;
+  readonly borderWidth?: number | undefined;
+  readonly borderColor?: ReadonlyArray<number> | undefined;
+  readonly backgroundColor?: ReadonlyArray<number> | undefined;
+  readonly onValue?: string | undefined;
+}
+
 export interface TextField {
   readonly _tag: "TextField";
   readonly name: string;
@@ -58,6 +71,7 @@ export interface TextField {
   readonly required: boolean;
   readonly rect?: Page.PageBox | undefined;
   readonly pageRef?: PdfRef | undefined;
+  readonly widgets: ReadonlyArray<FormWidget>;
 }
 
 export interface CheckBox {
@@ -68,6 +82,7 @@ export interface CheckBox {
   readonly onValue: string;
   readonly readOnly: boolean;
   readonly required: boolean;
+  readonly widgets: ReadonlyArray<FormWidget>;
 }
 
 export interface RadioGroup {
@@ -78,6 +93,7 @@ export interface RadioGroup {
   readonly options: ReadonlyArray<string>;
   readonly readOnly: boolean;
   readonly required: boolean;
+  readonly widgets: ReadonlyArray<FormWidget>;
 }
 
 export interface Dropdown {
@@ -89,6 +105,7 @@ export interface Dropdown {
   readonly editable: boolean;
   readonly readOnly: boolean;
   readonly required: boolean;
+  readonly widgets: ReadonlyArray<FormWidget>;
 }
 
 export interface OptionList {
@@ -100,6 +117,7 @@ export interface OptionList {
   readonly multiSelect: boolean;
   readonly readOnly: boolean;
   readonly required: boolean;
+  readonly widgets: ReadonlyArray<FormWidget>;
 }
 
 export interface Button {
@@ -108,6 +126,7 @@ export interface Button {
   readonly ref: PdfRef;
   readonly label?: string | undefined;
   readonly readOnly: boolean;
+  readonly widgets: ReadonlyArray<FormWidget>;
 }
 
 export interface SignatureField {
@@ -125,6 +144,7 @@ export interface SignatureField {
   readonly contentsLength?: number | undefined;
   readonly readOnly: boolean;
   readonly required: boolean;
+  readonly widgets: ReadonlyArray<FormWidget>;
 }
 
 export type PdfFormField =
@@ -140,7 +160,13 @@ export type PdfFormField =
 // Creation Option Types
 // ---------------------------------------------------------------------------
 
-export interface CreateTextFieldOptions {
+export interface WidgetStyleOptions {
+  readonly borderWidth?: number | undefined;
+  readonly borderColor?: PdfColor | undefined;
+  readonly backgroundColor?: PdfColor | undefined;
+}
+
+export interface CreateTextFieldOptions extends WidgetStyleOptions {
   readonly name: string;
   readonly pageIndex: number;
   readonly x: number;
@@ -155,7 +181,7 @@ export interface CreateTextFieldOptions {
   readonly required?: boolean | undefined;
 }
 
-export interface CreateCheckBoxOptions {
+export interface CreateCheckBoxOptions extends WidgetStyleOptions {
   readonly name: string;
   readonly pageIndex: number;
   readonly x: number;
@@ -168,7 +194,7 @@ export interface CreateCheckBoxOptions {
   readonly required?: boolean | undefined;
 }
 
-export interface CreateRadioOptionSpec {
+export interface CreateRadioOptionSpec extends WidgetStyleOptions {
   readonly value: string;
   readonly pageIndex: number;
   readonly x: number;
@@ -177,7 +203,7 @@ export interface CreateRadioOptionSpec {
   readonly height: number;
 }
 
-export interface CreateRadioGroupOptions {
+export interface CreateRadioGroupOptions extends WidgetStyleOptions {
   readonly name: string;
   readonly options: ReadonlyArray<CreateRadioOptionSpec>;
   readonly selected?: string | undefined;
@@ -185,7 +211,7 @@ export interface CreateRadioGroupOptions {
   readonly required?: boolean | undefined;
 }
 
-export interface CreateDropdownOptions {
+export interface CreateDropdownOptions extends WidgetStyleOptions {
   readonly name: string;
   readonly pageIndex: number;
   readonly x: number;
@@ -200,7 +226,7 @@ export interface CreateDropdownOptions {
   readonly required?: boolean | undefined;
 }
 
-export interface CreateOptionListOptions {
+export interface CreateOptionListOptions extends WidgetStyleOptions {
   readonly name: string;
   readonly pageIndex: number;
   readonly x: number;
@@ -215,7 +241,7 @@ export interface CreateOptionListOptions {
   readonly required?: boolean | undefined;
 }
 
-export interface CreateButtonOptions {
+export interface CreateButtonOptions extends WidgetStyleOptions {
   readonly name: string;
   readonly pageIndex: number;
   readonly x: number;
@@ -227,7 +253,7 @@ export interface CreateButtonOptions {
   readonly readOnly?: boolean | undefined;
 }
 
-export interface CreateSignatureFieldOptions {
+export interface CreateSignatureFieldOptions extends WidgetStyleOptions {
   readonly name: string;
   readonly pageIndex: number;
   readonly x: number;
@@ -236,6 +262,21 @@ export interface CreateSignatureFieldOptions {
   readonly height: number;
   readonly required?: boolean | undefined;
   readonly readOnly?: boolean | undefined;
+}
+
+export interface AddWidgetOptions extends WidgetStyleOptions {
+  readonly pageIndex: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly onValue?: string | undefined;
+  readonly rotation?: number | undefined;
+}
+
+export interface SetTextOptions {
+  readonly fontSize?: number | undefined;
+  readonly truncate?: boolean | undefined;
 }
 
 export interface GetFieldsOptions {
@@ -342,10 +383,10 @@ const escapePdfLiteral = (text: string): string => {
   return out;
 };
 
-const parseRect = (
+const parseRawRect = (
   doc: Document.PdfDocument,
   obj: PdfObject | undefined,
-): Page.PageBox | undefined => {
+): readonly [number, number, number, number] | undefined => {
   const resolved = Document.resolve(doc, obj);
   if (resolved === undefined || !isPdfArray(resolved) || resolved.items.length < 4) {
     return undefined;
@@ -366,12 +407,104 @@ const parseRect = (
   ) {
     return undefined;
   }
+  return [n0.value, n1.value, n2.value, n3.value] as const;
+};
+
+const parseRect = (
+  doc: Document.PdfDocument,
+  obj: PdfObject | undefined,
+): Page.PageBox | undefined => {
+  const raw = parseRawRect(doc, obj);
+  if (raw === undefined) {
+    return undefined;
+  }
   return {
-    x: Math.min(n0.value, n2.value),
-    y: Math.min(n1.value, n3.value),
-    width: Math.abs(n2.value - n0.value),
-    height: Math.abs(n3.value - n1.value),
+    x: Math.min(raw[0], raw[2]),
+    y: Math.min(raw[1], raw[3]),
+    width: Math.abs(raw[2] - raw[0]),
+    height: Math.abs(raw[3] - raw[1]),
   };
+};
+
+const extractNumberArray = (
+  doc: Document.PdfDocument,
+  obj: PdfObject | undefined,
+): ReadonlyArray<number> | undefined => {
+  const resolved = Document.resolve(doc, obj);
+  if (resolved === undefined || !isPdfArray(resolved)) {
+    return undefined;
+  }
+  const nums: Array<number> = [];
+  for (const item of resolved.items) {
+    const r = Document.resolve(doc, item);
+    if (r === undefined || !isPdfNumber(r)) {
+      return undefined;
+    }
+    nums.push(r.value);
+  }
+  return nums;
+};
+
+const colorToPdfArray = (color: PdfColor) => {
+  switch (color._tag) {
+    case "Gray":
+      return pdfArray([pdfNumber(color.gray)]);
+    case "Rgb":
+      return pdfArray([pdfNumber(color.r), pdfNumber(color.g), pdfNumber(color.b)]);
+    case "Cmyk":
+      return pdfArray([
+        pdfNumber(color.c),
+        pdfNumber(color.m),
+        pdfNumber(color.y),
+        pdfNumber(color.k),
+      ]);
+  }
+};
+
+const applyWidgetStyling = (
+  entries: Array<readonly [string, PdfObject]>,
+  opts: {
+    readonly borderWidth?: number | undefined;
+    readonly borderColor?: PdfColor | undefined;
+    readonly backgroundColor?: PdfColor | undefined;
+    readonly rotation?: number | undefined;
+    readonly label?: string | undefined;
+  },
+): void => {
+  if (
+    opts.borderWidth !== undefined &&
+    Number.isFinite(opts.borderWidth) &&
+    opts.borderWidth >= 0
+  ) {
+    entries.push(["BS", pdfDict([["W", pdfNumber(opts.borderWidth)]])]);
+  }
+  const mkEntries: Array<readonly [string, PdfObject]> = [];
+  if (opts.label !== undefined) {
+    mkEntries.push(["CA", pdfString(opts.label)]);
+  }
+  if (opts.borderColor !== undefined) {
+    mkEntries.push(["BC", colorToPdfArray(opts.borderColor)]);
+  }
+  if (opts.backgroundColor !== undefined) {
+    mkEntries.push(["BG", colorToPdfArray(opts.backgroundColor)]);
+  }
+  if (opts.rotation !== undefined && Number.isFinite(opts.rotation)) {
+    mkEntries.push(["R", pdfNumber(opts.rotation)]);
+  }
+  if (mkEntries.length > 0) {
+    entries.push(["MK", pdfDict(mkEntries)]);
+  }
+};
+
+const updateDaFontSize = (existingDa: string | undefined, fontSize: number): string => {
+  const formattedSize = formatNumber(fontSize);
+  if (existingDa !== undefined && existingDa.trim().length > 0) {
+    const pattern = /(\/[^\s/[\]()<>]+\s+)[0-9]+(?:\.[0-9]+)?(\s+Tf)/;
+    if (pattern.test(existingDa)) {
+      return existingDa.replace(pattern, `$1${formattedSize}$2`);
+    }
+  }
+  return `/Helv ${formattedSize} Tf 0 g`;
 };
 
 const rectToPdfArray = (x: number, y: number, width: number, height: number) =>
@@ -527,6 +660,102 @@ const hasChildField = (doc: Document.PdfDocument, kids: ReadonlyArray<PdfObject>
   return false;
 };
 
+const buildPageLookup = (
+  doc: Document.PdfDocument,
+): {
+  readonly pageIndexByObjNum: ReadonlyMap<number, number>;
+  readonly widgetToPage: ReadonlyMap<number, { readonly ref: PdfRef; readonly index: number }>;
+} => {
+  const pageIndexByObjNum = new Map<number, number>();
+  const widgetToPage = new Map<number, { readonly ref: PdfRef; readonly index: number }>();
+  const pageRefs = Page.getPageRefs(doc);
+  for (let i = 0; i < pageRefs.length; i++) {
+    const pageRef = pageRefs[i]!;
+    pageIndexByObjNum.set(pageRef.objectNumber, i);
+    const pageObj = Document.resolve(doc, pageRef);
+    if (pageObj === undefined || !isPdfDict(pageObj)) {
+      continue;
+    }
+    const annotsObj = Document.resolve(doc, pageObj.entries.get("Annots"));
+    if (annotsObj === undefined || !isPdfArray(annotsObj)) {
+      continue;
+    }
+    for (const item of annotsObj.items) {
+      if (isPdfRef(item)) {
+        widgetToPage.set(item.objectNumber, { ref: pageRef, index: i });
+      }
+    }
+  }
+  return { pageIndexByObjNum, widgetToPage };
+};
+
+const extractFormWidget = (
+  doc: Document.PdfDocument,
+  widgetRef: PdfRef,
+  widgetDict: PdfDict,
+  inheritedDa: string | undefined,
+  pageIndexByObjNum: ReadonlyMap<number, number>,
+  widgetToPage: ReadonlyMap<number, { readonly ref: PdfRef; readonly index: number }>,
+): FormWidget => {
+  const rect = parseRawRect(doc, widgetDict.entries.get("Rect"));
+
+  let pageRef: PdfRef | undefined;
+  let pageIndex: number | undefined;
+  const pEntry = widgetDict.entries.get("P");
+  if (pEntry !== undefined && isPdfRef(pEntry)) {
+    pageRef = pEntry;
+    pageIndex = pageIndexByObjNum.get(pEntry.objectNumber);
+    if (pageIndex === undefined) {
+      pageIndex = widgetToPage.get(widgetRef.objectNumber)?.index;
+    }
+  } else {
+    const owner = widgetToPage.get(widgetRef.objectNumber);
+    if (owner !== undefined) {
+      pageRef = owner.ref;
+      pageIndex = owner.index;
+    }
+  }
+
+  let rotation: number | undefined;
+  let borderColor: ReadonlyArray<number> | undefined;
+  let backgroundColor: ReadonlyArray<number> | undefined;
+  const mkObj = Document.resolve(doc, widgetDict.entries.get("MK"));
+  if (mkObj !== undefined && isPdfDict(mkObj)) {
+    const rObj = Document.resolve(doc, mkObj.entries.get("R"));
+    if (rObj !== undefined && isPdfNumber(rObj)) {
+      rotation = rObj.value;
+    }
+    borderColor = extractNumberArray(doc, mkObj.entries.get("BC"));
+    backgroundColor = extractNumberArray(doc, mkObj.entries.get("BG"));
+  }
+
+  let borderWidth: number | undefined;
+  const bsObj = Document.resolve(doc, widgetDict.entries.get("BS"));
+  if (bsObj !== undefined && isPdfDict(bsObj)) {
+    const wObj = Document.resolve(doc, bsObj.entries.get("W"));
+    if (wObj !== undefined && isPdfNumber(wObj)) {
+      borderWidth = wObj.value;
+    }
+  }
+
+  const da =
+    decodePdfTextString(Document.resolve(doc, widgetDict.entries.get("DA"))) ?? inheritedDa;
+  const onValue = extractWidgetOnValue(doc, widgetDict);
+
+  return {
+    ref: widgetRef,
+    ...(rect !== undefined ? { rect } : {}),
+    ...(pageIndex !== undefined ? { pageIndex } : {}),
+    ...(pageRef !== undefined ? { pageRef } : {}),
+    ...(rotation !== undefined ? { rotation } : {}),
+    ...(da !== undefined ? { da } : {}),
+    ...(borderWidth !== undefined ? { borderWidth } : {}),
+    ...(borderColor !== undefined ? { borderColor } : {}),
+    ...(backgroundColor !== undefined ? { backgroundColor } : {}),
+    ...(onValue !== undefined ? { onValue } : {}),
+  };
+};
+
 const collectInternalFields = (doc: Document.PdfDocument): ReadonlyArray<InternalFieldRecord> => {
   const acroInfo = getAcroFormInfo(doc);
   if (acroInfo === undefined) {
@@ -537,6 +766,7 @@ const collectInternalFields = (doc: Document.PdfDocument): ReadonlyArray<Interna
     return [];
   }
 
+  const { pageIndexByObjNum, widgetToPage } = buildPageLookup(doc);
   const rootDa = decodePdfTextString(Document.resolve(doc, acroInfo.dict.entries.get("DA")));
   const records: Array<InternalFieldRecord> = [];
   const visited = new Set<number>();
@@ -635,6 +865,9 @@ const collectInternalFields = (doc: Document.PdfDocument): ReadonlyArray<Interna
       widgets.push({ ref: nodeObj, dict });
     }
 
+    const formWidgets: ReadonlyArray<FormWidget> = widgets.map((w) =>
+      extractFormWidget(doc, w.ref, w.dict, da, pageIndexByObjNum, widgetToPage),
+    );
     const firstWidget = widgets[0];
     const resolvedV = Document.resolve(doc, vObj);
 
@@ -647,8 +880,7 @@ const collectInternalFields = (doc: Document.PdfDocument): ReadonlyArray<Interna
         firstWidget !== undefined
           ? parseRect(doc, firstWidget.dict.entries.get("Rect"))
           : undefined;
-      const pEntry = firstWidget?.dict.entries.get("P");
-      const pageRef = pEntry !== undefined && isPdfRef(pEntry) ? pEntry : undefined;
+      const pageRef = formWidgets[0]?.pageRef;
       field = {
         _tag: "TextField",
         name: qualifiedName,
@@ -660,6 +892,7 @@ const collectInternalFields = (doc: Document.PdfDocument): ReadonlyArray<Interna
         required,
         ...(rect !== undefined ? { rect } : {}),
         ...(pageRef !== undefined ? { pageRef } : {}),
+        widgets: formWidgets,
       };
     } else if (ft === "Btn") {
       if ((flags & FF_PUSHBUTTON) !== 0) {
@@ -680,6 +913,7 @@ const collectInternalFields = (doc: Document.PdfDocument): ReadonlyArray<Interna
           ref: nodeObj,
           ...(label !== undefined ? { label } : {}),
           readOnly,
+          widgets: formWidgets,
         };
       } else if ((flags & FF_RADIO) !== 0) {
         const optValues = extractChoiceOptions(doc, optObj);
@@ -745,6 +979,7 @@ const collectInternalFields = (doc: Document.PdfDocument): ReadonlyArray<Interna
           options,
           readOnly,
           required,
+          widgets: formWidgets,
         };
       } else {
         // CheckBox
@@ -783,6 +1018,7 @@ const collectInternalFields = (doc: Document.PdfDocument): ReadonlyArray<Interna
           onValue: resolvedOnValue,
           readOnly,
           required,
+          widgets: formWidgets,
         };
       }
     } else if (ft === "Ch") {
@@ -805,6 +1041,7 @@ const collectInternalFields = (doc: Document.PdfDocument): ReadonlyArray<Interna
           editable: (flags & FF_EDIT) !== 0,
           readOnly,
           required,
+          widgets: formWidgets,
         };
       } else {
         const selected: Array<string> = [];
@@ -832,6 +1069,7 @@ const collectInternalFields = (doc: Document.PdfDocument): ReadonlyArray<Interna
           multiSelect: (flags & FF_MULTI_SELECT) !== 0,
           readOnly,
           required,
+          widgets: formWidgets,
         };
       }
     } else if (ft === "Sig") {
@@ -904,6 +1142,7 @@ const collectInternalFields = (doc: Document.PdfDocument): ReadonlyArray<Interna
         ...(contentsLength !== undefined ? { contentsLength } : {}),
         readOnly,
         required,
+        widgets: formWidgets,
       };
     }
 
@@ -1531,6 +1770,9 @@ export const getSignatureField: {
   getTypedField(doc, name, "SignatureField"),
 );
 
+export const hasAcroForm = (doc: Document.PdfDocument): boolean =>
+  getAcroFormInfo(doc) !== undefined;
+
 export const hasSignatures = (doc: Document.PdfDocument): boolean =>
   collectInternalFields(doc).some((r) => r.field._tag === "SignatureField" && r.field.isSigned);
 
@@ -1674,6 +1916,7 @@ export const createTextField: {
       if (opts.maxLength !== undefined) {
         entries.push(["MaxLen", pdfNumber(opts.maxLength)]);
       }
+      applyWidgetStyling(entries, opts);
 
       const [fieldRef, docWithField] = Document.allocateObject(docWithAp, pdfDict(entries));
       const docWithForm = addFieldToAcroForm(docWithField, acroFormRef, fieldRef);
@@ -1753,6 +1996,7 @@ export const createCheckBox: {
       if (flags !== 0) {
         entries.push(["Ff", pdfNumber(flags)]);
       }
+      applyWidgetStyling(entries, opts);
 
       const [fieldRef, docWithField] = Document.allocateObject(docWithAp, pdfDict(entries));
       const docWithForm = addFieldToAcroForm(docWithField, acroFormRef, fieldRef);
@@ -1830,7 +2074,7 @@ export const createRadioGroup: {
         current = docWithAp;
 
         const stateName = opts.selected === opt.value ? opt.value : "Off";
-        const kidDict = pdfDict([
+        const kidEntries: Array<readonly [string, PdfObject]> = [
           ["Type", pdfName("Annot")],
           ["Subtype", pdfName("Widget")],
           ["Parent", parentRef],
@@ -1850,7 +2094,13 @@ export const createRadioGroup: {
               ],
             ]),
           ],
-        ]);
+        ];
+        applyWidgetStyling(kidEntries, {
+          borderWidth: opt.borderWidth ?? opts.borderWidth,
+          borderColor: opt.borderColor ?? opts.borderColor,
+          backgroundColor: opt.backgroundColor ?? opts.backgroundColor,
+        });
+        const kidDict = pdfDict(kidEntries);
 
         const [kidRef, docWithKid] = Document.allocateObject(current, kidDict);
         current = yield* addWidgetToPageAnnots(docWithKid, pageRef, kidRef);
@@ -1941,6 +2191,7 @@ export const createDropdown: {
           entries.push(["I", pdfArray([pdfNumber(idx)])]);
         }
       }
+      applyWidgetStyling(entries, opts);
 
       const [fieldRef, docWithField] = Document.allocateObject(docWithAp, pdfDict(entries));
       const docWithForm = addFieldToAcroForm(docWithField, acroFormRef, fieldRef);
@@ -2039,6 +2290,7 @@ export const createOptionList: {
           entries.push(["I", pdfArray(indices)]);
         }
       }
+      applyWidgetStyling(entries, opts);
 
       const [fieldRef, docWithField] = Document.allocateObject(docWithAp, pdfDict(entries));
       const docWithForm = addFieldToAcroForm(docWithField, acroFormRef, fieldRef);
@@ -2096,9 +2348,12 @@ export const createButton: {
         ["DA", pdfString(da)],
         ["AP", pdfDict([["N", apRef]])],
       ];
-      if (opts.label !== undefined) {
-        entries.push(["MK", pdfDict([["CA", pdfString(opts.label)]])]);
-      }
+      applyWidgetStyling(entries, {
+        borderWidth: opts.borderWidth,
+        borderColor: opts.borderColor,
+        backgroundColor: opts.backgroundColor,
+        label: opts.label,
+      });
 
       const [fieldRef, docWithField] = Document.allocateObject(docWithAp, pdfDict(entries));
       const docWithForm = addFieldToAcroForm(docWithField, acroFormRef, fieldRef);
@@ -2148,10 +2403,277 @@ export const createSignatureField: {
       if (flags !== 0) {
         entries.push(["Ff", pdfNumber(flags)]);
       }
+      applyWidgetStyling(entries, opts);
 
       const [fieldRef, docWithField] = Document.allocateObject(docWithAcro, pdfDict(entries));
       const docWithForm = addFieldToAcroForm(docWithField, acroFormRef, fieldRef);
       return yield* addWidgetToPageAnnots(docWithForm, pageRef, fieldRef);
+    }),
+);
+
+const WIDGET_ONLY_KEYS = new Set<string>([
+  "Type",
+  "Subtype",
+  "Rect",
+  "P",
+  "F",
+  "AP",
+  "AS",
+  "MK",
+  "BS",
+  "Border",
+  "H",
+  "A",
+]);
+
+const replaceRefInPageAnnots = (
+  doc: Document.PdfDocument,
+  oldRef: PdfRef,
+  newRef: PdfRef,
+): Document.PdfDocument => {
+  let current = doc;
+  const pageRefs = Page.getPageRefs(current);
+  for (const pageRef of pageRefs) {
+    const pageObj = Document.resolve(current, pageRef);
+    if (pageObj === undefined || !isPdfDict(pageObj)) {
+      continue;
+    }
+    const annotsObj = Document.resolve(current, pageObj.entries.get("Annots"));
+    if (annotsObj === undefined || !isPdfArray(annotsObj)) {
+      continue;
+    }
+    let changed = false;
+    const updatedItems = annotsObj.items.map((item) => {
+      if (isPdfRef(item) && item.objectNumber === oldRef.objectNumber) {
+        changed = true;
+        return newRef;
+      }
+      return item;
+    });
+    if (changed) {
+      const nextPageEntries = new Map(pageObj.entries);
+      nextPageEntries.set("Annots", pdfArray(updatedItems));
+      current = Document.setObject(current, pageRef, pdfDict(nextPageEntries));
+    }
+  }
+  return current;
+};
+
+export const addWidget: {
+  (
+    fieldName: string,
+    opts: AddWidgetOptions,
+  ): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
+  (
+    doc: Document.PdfDocument,
+    fieldName: string,
+    opts: AddWidgetOptions,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError>;
+} = Fn.dual(
+  3,
+  (
+    doc: Document.PdfDocument,
+    fieldName: string,
+    opts: AddWidgetOptions,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+    Effect.gen(function* () {
+      yield* validateRect(opts.x, opts.y, opts.width, opts.height, fieldName);
+      const record = yield* findInternalField(doc, fieldName);
+      const pageRef = yield* getPageRefByIndex(doc, opts.pageIndex, fieldName);
+
+      if (record.field._tag === "RadioGroup") {
+        if (opts.onValue === undefined || opts.onValue.length === 0 || opts.onValue === "Off") {
+          return yield* failForm(
+            `addWidget for RadioGroup "${fieldName}" requires a non-empty onValue other than "Off"`,
+            fieldName,
+          );
+        }
+      }
+
+      let current = doc;
+
+      // Determine if the field is currently merged (no /Kids) and needs splitting
+      const existingKidsObj = Document.resolve(current, record.dict.entries.get("Kids"));
+      const hasKids =
+        existingKidsObj !== undefined &&
+        isPdfArray(existingKidsObj) &&
+        existingKidsObj.items.length > 0;
+
+      let existingKidRefs: Array<PdfObject>;
+      let parentEntries: Map<string, PdfObject>;
+
+      if (hasKids) {
+        existingKidRefs = [...existingKidsObj.items];
+        parentEntries = new Map(record.dict.entries);
+      } else {
+        // Split merged field+widget into parent field + first child widget
+        const firstWidgetEntries = new Map<string, PdfObject>();
+        parentEntries = new Map<string, PdfObject>();
+
+        for (const [key, val] of record.dict.entries) {
+          if (WIDGET_ONLY_KEYS.has(key)) {
+            firstWidgetEntries.set(key, val);
+          } else {
+            parentEntries.set(key, val);
+          }
+        }
+        firstWidgetEntries.set("Type", pdfName("Annot"));
+        firstWidgetEntries.set("Subtype", pdfName("Widget"));
+        firstWidgetEntries.set("Parent", record.ref);
+        if (record.da !== undefined && !firstWidgetEntries.has("DA")) {
+          firstWidgetEntries.set("DA", pdfString(record.da));
+        }
+
+        const [firstWidgetRef, docWithFirst] = Document.allocateObject(
+          current,
+          pdfDict(firstWidgetEntries),
+        );
+        current = replaceRefInPageAnnots(docWithFirst, record.ref, firstWidgetRef);
+        existingKidRefs = [firstWidgetRef];
+      }
+
+      // Build new widget dictionary
+      const widgetEntries: Array<readonly [string, PdfObject]> = [
+        ["Type", pdfName("Annot")],
+        ["Subtype", pdfName("Widget")],
+        ["Parent", record.ref],
+        ["Rect", rectToPdfArray(opts.x, opts.y, opts.width, opts.height)],
+        ["P", pageRef],
+        ["F", pdfNumber(ANNOT_FLAG_PRINT)],
+      ];
+
+      if (record.da !== undefined) {
+        widgetEntries.push(["DA", pdfString(record.da)]);
+      }
+
+      const field = record.field;
+      switch (field._tag) {
+        case "TextField": {
+          const [apRef, docWithAp] = generateTextAppearance(
+            current,
+            opts.width,
+            opts.height,
+            field.value,
+            field.multiline,
+            record.da,
+          );
+          current = docWithAp;
+          widgetEntries.push(["AP", pdfDict([["N", apRef]])]);
+          break;
+        }
+        case "CheckBox": {
+          const onVal = opts.onValue ?? field.onValue;
+          if (onVal.length === 0 || onVal === "Off") {
+            return yield* failForm(
+              `Invalid CheckBox onValue "${onVal}" for field "${fieldName}"`,
+              fieldName,
+            );
+          }
+          const [onApRef, offApRef, docWithAp] = generateCheckBoxAppearances(
+            current,
+            opts.width,
+            opts.height,
+          );
+          current = docWithAp;
+          const stateName = field.checked ? onVal : "Off";
+          widgetEntries.push(["AS", pdfName(stateName)]);
+          widgetEntries.push([
+            "AP",
+            pdfDict([
+              [
+                "N",
+                pdfDict([
+                  [onVal, onApRef],
+                  ["Off", offApRef],
+                ]),
+              ],
+            ]),
+          ]);
+          break;
+        }
+        case "RadioGroup": {
+          const onVal = opts.onValue!;
+          const [onApRef, offApRef, docWithAp] = generateRadioAppearances(
+            current,
+            opts.width,
+            opts.height,
+          );
+          current = docWithAp;
+          const stateName = field.selected === onVal ? onVal : "Off";
+          widgetEntries.push(["AS", pdfName(stateName)]);
+          widgetEntries.push([
+            "AP",
+            pdfDict([
+              [
+                "N",
+                pdfDict([
+                  [onVal, onApRef],
+                  ["Off", offApRef],
+                ]),
+              ],
+            ]),
+          ]);
+          break;
+        }
+        case "Dropdown": {
+          const [apRef, docWithAp] = generateDropdownAppearance(
+            current,
+            opts.width,
+            opts.height,
+            field.selected,
+            record.da,
+          );
+          current = docWithAp;
+          widgetEntries.push(["AP", pdfDict([["N", apRef]])]);
+          break;
+        }
+        case "OptionList": {
+          const [apRef, docWithAp] = generateOptionListAppearance(
+            current,
+            opts.width,
+            opts.height,
+            field.options,
+            field.selected,
+            record.da,
+          );
+          current = docWithAp;
+          widgetEntries.push(["AP", pdfDict([["N", apRef]])]);
+          break;
+        }
+        case "Button": {
+          const [apRef, docWithAp] = generateButtonAppearance(
+            current,
+            opts.width,
+            opts.height,
+            field.label,
+            record.da,
+          );
+          current = docWithAp;
+          widgetEntries.push(["AP", pdfDict([["N", apRef]])]);
+          break;
+        }
+        case "SignatureField": {
+          break;
+        }
+      }
+
+      applyWidgetStyling(widgetEntries, {
+        borderWidth: opts.borderWidth,
+        borderColor: opts.borderColor,
+        backgroundColor: opts.backgroundColor,
+        rotation: opts.rotation,
+        ...(field._tag === "Button" && field.label !== undefined ? { label: field.label } : {}),
+      });
+
+      const [newWidgetRef, docWithNewWidget] = Document.allocateObject(
+        current,
+        pdfDict(widgetEntries),
+      );
+      current = docWithNewWidget;
+
+      parentEntries.set("Kids", pdfArray([...existingKidRefs, newWidgetRef]));
+      current = Document.setObject(current, record.ref, pdfDict(parentEntries));
+      return yield* addWidgetToPageAnnots(current, pageRef, newWidgetRef);
     }),
 );
 
@@ -2163,18 +2685,21 @@ export const setText: {
   (
     name: string,
     value: string,
+    options?: SetTextOptions,
   ): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
   (
     doc: Document.PdfDocument,
     name: string,
     value: string,
+    options?: SetTextOptions,
   ): Effect.Effect<Document.PdfDocument, PdfFormError>;
 } = Fn.dual(
-  3,
+  (args) => Document.isPdfDocument(args[0]),
   (
     doc: Document.PdfDocument,
     name: string,
     value: string,
+    options?: SetTextOptions,
   ): Effect.Effect<Document.PdfDocument, PdfFormError> =>
     Effect.gen(function* () {
       const record = yield* findInternalField(doc, name);
@@ -2184,16 +2709,36 @@ export const setText: {
           name,
         );
       }
-      if (record.field.maxLength !== undefined && value.length > record.field.maxLength) {
-        return yield* failForm(
-          `Value length (${value.length}) exceeds maxLength (${record.field.maxLength}) for field "${name}"`,
-          name,
-        );
+
+      if (
+        options?.fontSize !== undefined &&
+        (!Number.isFinite(options.fontSize) || options.fontSize < 0)
+      ) {
+        return yield* failForm(`Invalid fontSize ${options.fontSize} for field "${name}"`, name);
+      }
+
+      let effectiveValue = value;
+      if (record.field.maxLength !== undefined && effectiveValue.length > record.field.maxLength) {
+        if (options?.truncate === true) {
+          effectiveValue = effectiveValue.slice(0, record.field.maxLength);
+        } else {
+          return yield* failForm(
+            `Value length (${effectiveValue.length}) exceeds maxLength (${record.field.maxLength}) for field "${name}"`,
+            name,
+          );
+        }
       }
 
       let current = doc;
       const nextFieldEntries = new Map(record.dict.entries);
-      nextFieldEntries.set("V", pdfString(value));
+      nextFieldEntries.set("V", pdfString(effectiveValue));
+
+      let effectiveFieldDa = record.da;
+      if (options?.fontSize !== undefined) {
+        effectiveFieldDa = updateDaFontSize(record.da, options.fontSize);
+        nextFieldEntries.set("DA", pdfString(effectiveFieldDa));
+      }
+
       current = Document.setObject(current, record.ref, pdfDict(nextFieldEntries));
 
       for (const widget of record.widgets) {
@@ -2201,23 +2746,29 @@ export const setText: {
         if (wDictObj === undefined || !isPdfDict(wDictObj)) {
           continue;
         }
+        const nextWidgetEntries = new Map(wDictObj.entries);
+        let widgetDa =
+          decodePdfTextString(Document.resolve(current, wDictObj.entries.get("DA"))) ??
+          effectiveFieldDa;
+        if (options?.fontSize !== undefined) {
+          widgetDa = updateDaFontSize(widgetDa, options.fontSize);
+          nextWidgetEntries.set("DA", pdfString(widgetDa));
+        }
+
         const rect = parseRect(current, wDictObj.entries.get("Rect"));
         if (rect !== undefined && rect.width > 0 && rect.height > 0) {
-          const widgetDa =
-            decodePdfTextString(Document.resolve(current, wDictObj.entries.get("DA"))) ?? record.da;
           const [apRef, docWithAp] = generateTextAppearance(
             current,
             rect.width,
             rect.height,
-            value,
+            effectiveValue,
             record.field.multiline,
             widgetDa,
           );
           current = docWithAp;
-          const nextWidgetEntries = new Map(wDictObj.entries);
           nextWidgetEntries.set("AP", pdfDict([["N", apRef]]));
-          current = Document.setObject(current, widget.ref, pdfDict(nextWidgetEntries));
         }
+        current = Document.setObject(current, widget.ref, pdfDict(nextWidgetEntries));
       }
 
       return current;
@@ -2660,6 +3211,644 @@ export const fillFields: {
           }
         }
       }
+      return current;
+    }),
+);
+
+// ---------------------------------------------------------------------------
+// Field Mutations, Styling & Appearance Updates
+// ---------------------------------------------------------------------------
+
+const regenerateWidgetAppearance = (
+  doc: Document.PdfDocument,
+  record: InternalFieldRecord,
+  widgetIndex: number,
+  widgetRef: PdfRef,
+  overrideDa?: string,
+): Document.PdfDocument => {
+  let current = doc;
+  const wDictObj = Document.resolve(current, widgetRef);
+  if (wDictObj === undefined || !isPdfDict(wDictObj)) {
+    return current;
+  }
+  const rect = parseRect(current, wDictObj.entries.get("Rect"));
+  if (rect === undefined || rect.width <= 0 || rect.height <= 0) {
+    return current;
+  }
+
+  const widgetDa =
+    overrideDa ??
+    decodePdfTextString(Document.resolve(current, wDictObj.entries.get("DA"))) ??
+    record.da;
+  const nextWidgetEntries = new Map(wDictObj.entries);
+  const field = record.field;
+
+  switch (field._tag) {
+    case "TextField": {
+      const [apRef, docWithAp] = generateTextAppearance(
+        current,
+        rect.width,
+        rect.height,
+        field.value,
+        field.multiline,
+        widgetDa,
+      );
+      current = docWithAp;
+      nextWidgetEntries.set("AP", pdfDict([["N", apRef]]));
+      break;
+    }
+    case "CheckBox": {
+      const onVal = extractWidgetOnValue(current, wDictObj) ?? field.onValue;
+      const [onApRef, offApRef, docWithAp] = generateCheckBoxAppearances(
+        current,
+        rect.width,
+        rect.height,
+      );
+      current = docWithAp;
+      nextWidgetEntries.set(
+        "AP",
+        pdfDict([
+          [
+            "N",
+            pdfDict([
+              [onVal, onApRef],
+              ["Off", offApRef],
+            ]),
+          ],
+        ]),
+      );
+      break;
+    }
+    case "RadioGroup": {
+      const optValues = extractChoiceOptions(current, record.dict.entries.get("Opt"));
+      const onVal =
+        extractWidgetOnValue(current, wDictObj) ??
+        (optValues.length > 0 ? String(widgetIndex) : field.options[widgetIndex]);
+      if (onVal !== undefined) {
+        const [onApRef, offApRef, docWithAp] = generateRadioAppearances(
+          current,
+          rect.width,
+          rect.height,
+        );
+        current = docWithAp;
+        nextWidgetEntries.set(
+          "AP",
+          pdfDict([
+            [
+              "N",
+              pdfDict([
+                [onVal, onApRef],
+                ["Off", offApRef],
+              ]),
+            ],
+          ]),
+        );
+      }
+      break;
+    }
+    case "Dropdown": {
+      const [apRef, docWithAp] = generateDropdownAppearance(
+        current,
+        rect.width,
+        rect.height,
+        field.selected,
+        widgetDa,
+      );
+      current = docWithAp;
+      nextWidgetEntries.set("AP", pdfDict([["N", apRef]]));
+      break;
+    }
+    case "OptionList": {
+      const [apRef, docWithAp] = generateOptionListAppearance(
+        current,
+        rect.width,
+        rect.height,
+        field.options,
+        field.selected,
+        widgetDa,
+      );
+      current = docWithAp;
+      nextWidgetEntries.set("AP", pdfDict([["N", apRef]]));
+      break;
+    }
+    case "Button": {
+      const [apRef, docWithAp] = generateButtonAppearance(
+        current,
+        rect.width,
+        rect.height,
+        field.label,
+        widgetDa,
+      );
+      current = docWithAp;
+      nextWidgetEntries.set("AP", pdfDict([["N", apRef]]));
+      break;
+    }
+    case "SignatureField": {
+      return current;
+    }
+  }
+
+  return Document.setObject(current, widgetRef, pdfDict(nextWidgetEntries));
+};
+
+export const setFontSize: {
+  (
+    name: string,
+    fontSize: number,
+  ): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
+  (
+    doc: Document.PdfDocument,
+    name: string,
+    fontSize: number,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError>;
+} = Fn.dual(
+  3,
+  (
+    doc: Document.PdfDocument,
+    name: string,
+    fontSize: number,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+    Effect.gen(function* () {
+      if (!Number.isFinite(fontSize) || fontSize < 0) {
+        return yield* failForm(`Invalid fontSize ${fontSize} for field "${name}"`, name);
+      }
+      const record = yield* findInternalField(doc, name);
+
+      let current = doc;
+      const newFieldDa = updateDaFontSize(record.da, fontSize);
+      const nextFieldEntries = new Map(record.dict.entries);
+      nextFieldEntries.set("DA", pdfString(newFieldDa));
+      current = Document.setObject(current, record.ref, pdfDict(nextFieldEntries));
+
+      for (let i = 0; i < record.widgets.length; i++) {
+        const widget = record.widgets[i]!;
+        const wDictObj = Document.resolve(current, widget.ref);
+        if (wDictObj === undefined || !isPdfDict(wDictObj)) {
+          continue;
+        }
+        const existingWidgetDa =
+          decodePdfTextString(Document.resolve(current, wDictObj.entries.get("DA"))) ?? newFieldDa;
+        const newWidgetDa = updateDaFontSize(existingWidgetDa, fontSize);
+        const nextWidgetEntries = new Map(wDictObj.entries);
+        nextWidgetEntries.set("DA", pdfString(newWidgetDa));
+        current = Document.setObject(current, widget.ref, pdfDict(nextWidgetEntries));
+        current = regenerateWidgetAppearance(current, record, i, widget.ref, newWidgetDa);
+      }
+
+      return current;
+    }),
+);
+
+export const updateFieldAppearances = (
+  doc: Document.PdfDocument,
+): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+  Effect.gen(function* () {
+    yield* checkNotXfaOnly(doc);
+    const records = collectInternalFields(doc);
+    let current = doc;
+    for (const record of records) {
+      for (let i = 0; i < record.widgets.length; i++) {
+        const widget = record.widgets[i]!;
+        current = regenerateWidgetAppearance(current, record, i, widget.ref);
+      }
+    }
+    return current;
+  });
+
+export const setReadOnly: {
+  (
+    name: string,
+    readOnly: boolean,
+  ): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
+  (
+    doc: Document.PdfDocument,
+    name: string,
+    readOnly: boolean,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError>;
+} = Fn.dual(
+  3,
+  (
+    doc: Document.PdfDocument,
+    name: string,
+    readOnly: boolean,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+    Effect.gen(function* () {
+      const record = yield* findInternalField(doc, name);
+      const nextFlags = readOnly ? record.ff | FF_READ_ONLY : record.ff & ~FF_READ_ONLY;
+      const nextFieldEntries = new Map(record.dict.entries);
+      nextFieldEntries.set("Ff", pdfNumber(nextFlags));
+      return Document.setObject(doc, record.ref, pdfDict(nextFieldEntries));
+    }),
+);
+
+export const makeAllReadOnly = (
+  doc: Document.PdfDocument,
+): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+  Effect.gen(function* () {
+    yield* checkNotXfaOnly(doc);
+    const records = collectInternalFields(doc);
+    let current = doc;
+    for (const record of records) {
+      const fieldObj = Document.resolve(current, record.ref);
+      if (fieldObj === undefined || !isPdfDict(fieldObj)) {
+        continue;
+      }
+      const nextFlags = record.ff | FF_READ_ONLY;
+      const nextFieldEntries = new Map(fieldObj.entries);
+      nextFieldEntries.set("Ff", pdfNumber(nextFlags));
+      current = Document.setObject(current, record.ref, pdfDict(nextFieldEntries));
+    }
+    return current;
+  });
+
+const removeRefsFromPageAnnots = (
+  doc: Document.PdfDocument,
+  objNumsToRemove: ReadonlySet<number>,
+  removeAllWidgets: boolean,
+): Document.PdfDocument => {
+  let current = doc;
+  const pageRefs = Page.getPageRefs(current);
+  for (const pageRef of pageRefs) {
+    const pageObj = Document.resolve(current, pageRef);
+    if (pageObj === undefined || !isPdfDict(pageObj)) {
+      continue;
+    }
+    const annotsObj = Document.resolve(current, pageObj.entries.get("Annots"));
+    if (annotsObj === undefined || !isPdfArray(annotsObj)) {
+      continue;
+    }
+
+    const remaining: Array<PdfObject> = [];
+    let changed = false;
+    for (const item of annotsObj.items) {
+      if (isPdfRef(item) && objNumsToRemove.has(item.objectNumber)) {
+        changed = true;
+        continue;
+      }
+      if (removeAllWidgets) {
+        const resolvedAnnot = Document.resolve(current, item);
+        if (resolvedAnnot !== undefined && isPdfDict(resolvedAnnot)) {
+          const subtypeObj = Document.resolve(current, resolvedAnnot.entries.get("Subtype"));
+          if (subtypeObj !== undefined && isPdfName(subtypeObj) && subtypeObj.value === "Widget") {
+            changed = true;
+            continue;
+          }
+        }
+      }
+      remaining.push(item);
+    }
+
+    if (changed) {
+      const nextPageEntries = new Map(pageObj.entries);
+      if (remaining.length === 0) {
+        nextPageEntries.delete("Annots");
+      } else {
+        nextPageEntries.set("Annots", pdfArray(remaining));
+      }
+      current = Document.setObject(current, pageRef, pdfDict(nextPageEntries));
+    }
+  }
+  return current;
+};
+
+const removeRefFromAcroFormFields = (
+  doc: Document.PdfDocument,
+  targetObjNum: number,
+): Document.PdfDocument => {
+  const acroInfo = getAcroFormInfo(doc);
+  if (acroInfo === undefined) {
+    return doc;
+  }
+  const fieldsObj = Document.resolve(doc, acroInfo.dict.entries.get("Fields"));
+  if (fieldsObj === undefined || !isPdfArray(fieldsObj)) {
+    return doc;
+  }
+  const filtered = fieldsObj.items.filter(
+    (item) => !(isPdfRef(item) && item.objectNumber === targetObjNum),
+  );
+  if (filtered.length === fieldsObj.items.length) {
+    return doc;
+  }
+  const nextAcroEntries = new Map(acroInfo.dict.entries);
+  nextAcroEntries.set("Fields", pdfArray(filtered));
+  const nextAcroDict = pdfDict(nextAcroEntries);
+
+  if (acroInfo.ref !== undefined) {
+    return Document.setObject(doc, acroInfo.ref, nextAcroDict);
+  }
+  const catalog = Document.getCatalog(doc);
+  if (catalog !== undefined) {
+    const nextCatalogEntries = new Map(catalog.entries);
+    nextCatalogEntries.set("AcroForm", nextAcroDict);
+    return Document.setObject(doc, doc.catalogRef, pdfDict(nextCatalogEntries));
+  }
+  return doc;
+};
+
+export const removeField: {
+  (name: string): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
+  (doc: Document.PdfDocument, name: string): Effect.Effect<Document.PdfDocument, PdfFormError>;
+} = Fn.dual(
+  2,
+  (doc: Document.PdfDocument, name: string): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+    Effect.gen(function* () {
+      const record = yield* findInternalField(doc, name);
+      let current = doc;
+
+      const refsToDelete = new Map<number, PdfRef>();
+      refsToDelete.set(record.ref.objectNumber, record.ref);
+      const widgetObjNums = new Set<number>();
+      for (const w of record.widgets) {
+        refsToDelete.set(w.ref.objectNumber, w.ref);
+        widgetObjNums.add(w.ref.objectNumber);
+      }
+
+      // Remove from parent /Kids (and prune empty non-terminal parents) or /AcroForm /Fields
+      let currentRef: PdfRef = record.ref;
+      let parentEntry = record.dict.entries.get("Parent");
+      while (parentEntry !== undefined && isPdfRef(parentEntry)) {
+        const parentRef: PdfRef = parentEntry;
+        const parentObj = Document.resolve(current, parentRef);
+        if (parentObj === undefined || !isPdfDict(parentObj)) {
+          break;
+        }
+        const kidsObj = Document.resolve(current, parentObj.entries.get("Kids"));
+        if (kidsObj === undefined || !isPdfArray(kidsObj)) {
+          break;
+        }
+        const remainingKids = kidsObj.items.filter(
+          (item) => !(isPdfRef(item) && item.objectNumber === currentRef.objectNumber),
+        );
+        if (remainingKids.length > 0) {
+          const nextParentEntries = new Map(parentObj.entries);
+          nextParentEntries.set("Kids", pdfArray(remainingKids));
+          current = Document.setObject(current, parentRef, pdfDict(nextParentEntries));
+          break;
+        }
+        // Parent now has no kids — prune it as well
+        refsToDelete.set(parentRef.objectNumber, parentRef);
+        currentRef = parentRef;
+        parentEntry = parentObj.entries.get("Parent");
+      }
+
+      current = removeRefFromAcroFormFields(current, currentRef.objectNumber);
+      current = removeRefsFromPageAnnots(current, widgetObjNums, false);
+
+      for (const ref of refsToDelete.values()) {
+        current = Document.deleteObject(current, ref);
+      }
+
+      return current;
+    }),
+);
+
+export const removeAllFields = (
+  doc: Document.PdfDocument,
+): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+  Effect.sync(() => {
+    let current = doc;
+    const acroInfo = getAcroFormInfo(current);
+    const refsToDelete = new Map<number, PdfRef>();
+    const widgetObjNums = new Set<number>();
+
+    if (acroInfo !== undefined) {
+      const fieldsObj = Document.resolve(current, acroInfo.dict.entries.get("Fields"));
+      if (fieldsObj !== undefined && isPdfArray(fieldsObj)) {
+        const collectAllFieldRefs = (items: ReadonlyArray<PdfObject>): void => {
+          for (const item of items) {
+            if (!isPdfRef(item) || refsToDelete.has(item.objectNumber)) {
+              continue;
+            }
+            refsToDelete.set(item.objectNumber, item);
+            widgetObjNums.add(item.objectNumber);
+            const obj = Document.resolve(current, item);
+            if (obj !== undefined && isPdfDict(obj)) {
+              const kidsObj = Document.resolve(current, obj.entries.get("Kids"));
+              if (kidsObj !== undefined && isPdfArray(kidsObj)) {
+                collectAllFieldRefs(kidsObj.items);
+              }
+            }
+          }
+        };
+        collectAllFieldRefs(fieldsObj.items);
+      }
+      if (acroInfo.ref !== undefined) {
+        refsToDelete.set(acroInfo.ref.objectNumber, acroInfo.ref);
+      }
+    }
+
+    current = removeRefsFromPageAnnots(current, widgetObjNums, true);
+
+    const catalog = Document.getCatalog(current);
+    if (catalog !== undefined && catalog.entries.has("AcroForm")) {
+      const nextCatalogEntries = new Map(catalog.entries);
+      nextCatalogEntries.delete("AcroForm");
+      current = Document.setObject(current, current.catalogRef, pdfDict(nextCatalogEntries));
+    }
+
+    for (const ref of refsToDelete.values()) {
+      current = Document.deleteObject(current, ref);
+    }
+
+    return current;
+  });
+
+export const clearWidgetAppearance: {
+  (name: string): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
+  (doc: Document.PdfDocument, name: string): Effect.Effect<Document.PdfDocument, PdfFormError>;
+} = Fn.dual(
+  2,
+  (doc: Document.PdfDocument, name: string): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+    Effect.gen(function* () {
+      const record = yield* findInternalField(doc, name);
+      let current = doc;
+
+      const targetRefs = new Map<number, PdfRef>();
+      targetRefs.set(record.ref.objectNumber, record.ref);
+      for (const w of record.widgets) {
+        targetRefs.set(w.ref.objectNumber, w.ref);
+      }
+
+      for (const ref of targetRefs.values()) {
+        const dictObj = Document.resolve(current, ref);
+        if (dictObj === undefined || !isPdfDict(dictObj)) {
+          continue;
+        }
+        const nextEntries = new Map(dictObj.entries);
+        nextEntries.delete("AP");
+
+        const mkObj = Document.resolve(current, nextEntries.get("MK"));
+        if (mkObj !== undefined && isPdfDict(mkObj)) {
+          const nextMk = new Map(mkObj.entries);
+          nextMk.delete("BG");
+          nextMk.delete("BC");
+          if (nextMk.size === 0) {
+            nextEntries.delete("MK");
+          } else {
+            nextEntries.set("MK", pdfDict(nextMk));
+          }
+        }
+
+        current = Document.setObject(current, ref, pdfDict(nextEntries));
+      }
+
+      return current;
+    }),
+);
+
+export const renameOnValue: {
+  (
+    name: string,
+    oldOnValue: string,
+    newOnValue: string,
+  ): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
+  (
+    doc: Document.PdfDocument,
+    name: string,
+    oldOnValue: string,
+    newOnValue: string,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError>;
+} = Fn.dual(
+  4,
+  (
+    doc: Document.PdfDocument,
+    name: string,
+    oldOnValue: string,
+    newOnValue: string,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+    Effect.gen(function* () {
+      if (newOnValue.length === 0 || newOnValue === "Off") {
+        return yield* failForm(`Invalid new onValue "${newOnValue}" for field "${name}"`, name);
+      }
+      const record = yield* findInternalField(doc, name);
+      if (record.field._tag !== "CheckBox" && record.field._tag !== "RadioGroup") {
+        return yield* failForm(
+          `Cannot renameOnValue on field "${name}": expected CheckBox or RadioGroup, found ${record.field._tag}`,
+          name,
+        );
+      }
+      if (oldOnValue === newOnValue) {
+        return doc;
+      }
+
+      let current = doc;
+
+      // Update field /V and /Opt if matching oldOnValue
+      const nextFieldEntries = new Map(record.dict.entries);
+      let fieldChanged = false;
+      const vObj = Document.resolve(current, nextFieldEntries.get("V"));
+      if (vObj !== undefined && isPdfName(vObj) && vObj.value === oldOnValue) {
+        nextFieldEntries.set("V", pdfName(newOnValue));
+        fieldChanged = true;
+      }
+      const optObj = Document.resolve(current, nextFieldEntries.get("Opt"));
+      if (optObj !== undefined && isPdfArray(optObj)) {
+        let optChanged = false;
+        const nextOptItems = optObj.items.map((item) => {
+          const decoded = decodePdfTextString(Document.resolve(current, item));
+          if (decoded === oldOnValue) {
+            optChanged = true;
+            return pdfString(newOnValue);
+          }
+          return item;
+        });
+        if (optChanged) {
+          nextFieldEntries.set("Opt", pdfArray(nextOptItems));
+          fieldChanged = true;
+        }
+      }
+      if (fieldChanged) {
+        current = Document.setObject(current, record.ref, pdfDict(nextFieldEntries));
+      }
+
+      for (const widget of record.widgets) {
+        const wDictObj = Document.resolve(current, widget.ref);
+        if (wDictObj === undefined || !isPdfDict(wDictObj)) {
+          continue;
+        }
+        const nextWidgetEntries = new Map(wDictObj.entries);
+        let widgetChanged = false;
+
+        const apObj = Document.resolve(current, nextWidgetEntries.get("AP"));
+        if (apObj !== undefined && isPdfDict(apObj)) {
+          const nObj = Document.resolve(current, apObj.entries.get("N"));
+          if (nObj !== undefined && isPdfDict(nObj) && nObj.entries.has(oldOnValue)) {
+            const nextNEntries = new Map<string, PdfObject>();
+            for (const [k, v] of nObj.entries) {
+              nextNEntries.set(k === oldOnValue ? newOnValue : k, v);
+            }
+            const nextApEntries = new Map(apObj.entries);
+            nextApEntries.set("N", pdfDict(nextNEntries));
+            nextWidgetEntries.set("AP", pdfDict(nextApEntries));
+            widgetChanged = true;
+          }
+        }
+
+        const asObj = Document.resolve(current, nextWidgetEntries.get("AS"));
+        if (asObj !== undefined && isPdfName(asObj) && asObj.value === oldOnValue) {
+          nextWidgetEntries.set("AS", pdfName(newOnValue));
+          widgetChanged = true;
+        }
+
+        if (widgetChanged) {
+          current = Document.setObject(current, widget.ref, pdfDict(nextWidgetEntries));
+        }
+      }
+
+      return current;
+    }),
+);
+
+export const convertFieldToSignature: {
+  (name: string): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
+  (doc: Document.PdfDocument, name: string): Effect.Effect<Document.PdfDocument, PdfFormError>;
+} = Fn.dual(
+  2,
+  (doc: Document.PdfDocument, name: string): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+    Effect.gen(function* () {
+      const record = yield* findInternalField(doc, name);
+      if (record.field._tag !== "TextField") {
+        return yield* failForm(
+          `Cannot convertFieldToSignature on field "${name}": expected TextField, found ${record.field._tag}`,
+          name,
+        );
+      }
+
+      let current = doc;
+      const nextFieldEntries = new Map(record.dict.entries);
+      nextFieldEntries.set("FT", pdfName("Sig"));
+      nextFieldEntries.delete("V");
+      nextFieldEntries.delete("DV");
+      nextFieldEntries.delete("MaxLen");
+      nextFieldEntries.delete("DA");
+      nextFieldEntries.delete("Q");
+      nextFieldEntries.delete("AP");
+
+      // Preserve only universal field flags (readOnly, required)
+      const preservedFlags = record.ff & (FF_READ_ONLY | FF_REQUIRED);
+      if (preservedFlags !== 0) {
+        nextFieldEntries.set("Ff", pdfNumber(preservedFlags));
+      } else {
+        nextFieldEntries.delete("Ff");
+      }
+
+      current = Document.setObject(current, record.ref, pdfDict(nextFieldEntries));
+
+      // Clear text-specific /DA and /AP on separated child widgets while preserving rects/pages
+      for (const widget of record.widgets) {
+        if (widget.ref.objectNumber === record.ref.objectNumber) {
+          continue;
+        }
+        const wDictObj = Document.resolve(current, widget.ref);
+        if (wDictObj === undefined || !isPdfDict(wDictObj)) {
+          continue;
+        }
+        const nextWidgetEntries = new Map(wDictObj.entries);
+        nextWidgetEntries.delete("DA");
+        nextWidgetEntries.delete("AP");
+        current = Document.setObject(current, widget.ref, pdfDict(nextWidgetEntries));
+      }
+
       return current;
     }),
 );

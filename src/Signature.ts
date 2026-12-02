@@ -1160,6 +1160,7 @@ export interface SignatureVerificationResult {
   readonly signerCommonName?: string | undefined;
   readonly reason?: string | undefined;
   readonly location?: string | undefined;
+  readonly contactInfo?: string | undefined;
   readonly signingTime?: Date | undefined;
   readonly subFilter?: string | undefined;
   readonly byteRange: readonly [number, number, number, number];
@@ -1218,6 +1219,12 @@ const verifySingleSignature = (
     const location =
       locationObj !== undefined && isPdfString(locationObj) ? locationObj.value : undefined;
 
+    const contactInfoObj = parsed.resolve(sigDict.entries.get("ContactInfo"));
+    const contactInfo =
+      contactInfoObj !== undefined && isPdfString(contactInfoObj)
+        ? contactInfoObj.value
+        : undefined;
+
     const nameObj = parsed.resolve(sigDict.entries.get("Name"));
     const dictName = nameObj !== undefined && isPdfString(nameObj) ? nameObj.value : undefined;
 
@@ -1236,6 +1243,7 @@ const verifySingleSignature = (
         signerCommonName: dictName,
         reason,
         location,
+        contactInfo,
         signingTime: dictSigningTime,
         subFilter,
         byteRange: [0, 0, 0, 0] as const,
@@ -1258,6 +1266,7 @@ const verifySingleSignature = (
         signerCommonName: dictName,
         reason,
         location,
+        contactInfo,
         signingTime: dictSigningTime,
         subFilter,
         byteRange,
@@ -1276,6 +1285,7 @@ const verifySingleSignature = (
         signerCommonName: dictName,
         reason,
         location,
+        contactInfo,
         signingTime: dictSigningTime,
         subFilter,
         byteRange,
@@ -1295,6 +1305,7 @@ const verifySingleSignature = (
         signerCommonName: dictName,
         reason,
         location,
+        contactInfo,
         signingTime: dictSigningTime,
         subFilter,
         byteRange,
@@ -1319,6 +1330,7 @@ const verifySingleSignature = (
         signerCommonName,
         reason,
         location,
+        contactInfo,
         signingTime,
         subFilter,
         byteRange,
@@ -1353,6 +1365,7 @@ const verifySingleSignature = (
         signerCommonName,
         reason,
         location,
+        contactInfo,
         signingTime,
         subFilter,
         byteRange,
@@ -1381,6 +1394,7 @@ const verifySingleSignature = (
       signerCommonName,
       reason,
       location,
+      contactInfo,
       signingTime,
       subFilter,
       byteRange,
