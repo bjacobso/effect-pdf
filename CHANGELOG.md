@@ -1,5 +1,11 @@
 # effect-pdf
 
+## 0.1.1
+
+### Patch Changes
+
+- 5eb7a20: Use `effect/crypto` (`Digest` incl. MD5, `Cipher`, `SecureRandom`) in `PdfCrypto` and honor Effect's `FileSystem` service in `readPdfFile`/`writePdfFile` when provided.
+
 ## 0.1.0
 
 ### Minor Changes

@@ -1,6 +1,6 @@
 {
   "name": "effect-pdf",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Effect-native PDF parsing, creation, manipulation, and AcroForm engine",
   "keywords": [
     "acroform",
