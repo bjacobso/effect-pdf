@@ -448,7 +448,7 @@ describe("Schema (AcroForm decode & fill)", () => {
     const bundle = await rolldown({
       input: path.resolve("src/Schema.ts"),
       platform: "browser",
-      external: ["effect"],
+      external: [/^effect(\/.*)?$/],
       onwarn: (warning) => {
         warnings.push(warning.message);
       },

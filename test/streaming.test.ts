@@ -482,7 +482,7 @@ describe("StreamAdapter browser bundle check", () => {
     const bundle = await rolldown({
       input: path.resolve("src/StreamAdapter.ts"),
       platform: "browser",
-      external: ["effect"],
+      external: [/^effect(\/.*)?$/],
       onwarn: (warning) => {
         warnings.push(warning.message);
       },

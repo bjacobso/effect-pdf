@@ -397,7 +397,7 @@ describe("Wave 1 Conformance Suite", () => {
       const ownWarnings: Array<string> = [];
       const ownBundle = await rolldown({
         input: path.resolve("src/index.ts"),
-        external: ["effect"],
+        external: [/^effect(\/.*)?$/],
         platform: "browser",
         onwarn: (warning) => {
           ownWarnings.push(warning.message);

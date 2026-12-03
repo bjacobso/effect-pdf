@@ -1,4 +1,5 @@
 import { Context, Effect, Function as Fn, Layer, Option } from "effect";
+import { Cipher, Digest, SecureRandom } from "effect/crypto";
 import { PdfEncryptedError } from "./Diagnostic.js";
 
 export interface PdfCryptoService {
@@ -28,7 +29,7 @@ export interface PdfCryptoService {
 
 const ZERO_IV = new Uint8Array(16);
 const FULL_PKCS7_BLOCK = new Uint8Array(16).fill(16);
-const MAX_RANDOM_CHUNK = 65_536;
+const cipherLayer = Cipher.layerWebCrypto.pipe(Layer.provide(SecureRandom.layerWebCrypto));
 
 const cryptoError = (message: string, cause?: unknown): PdfEncryptedError =>
   new PdfEncryptedError({
@@ -52,110 +53,19 @@ const getSubtleCrypto = (): Effect.Effect<SubtleCrypto, PdfEncryptedError> => {
   return Effect.succeed(subtle);
 };
 
-const webDigest = (
-  algorithm: "SHA-256" | "SHA-384" | "SHA-512",
+const effectDigest = (
+  algorithm: Digest.Algorithm,
   data: Uint8Array,
 ): Effect.Effect<Uint8Array, PdfEncryptedError> =>
-  Effect.flatMap(getSubtleCrypto(), (subtle) =>
-    Effect.tryPromise({
-      try: async () => new Uint8Array(await subtle.digest(algorithm, toBufferSource(data))),
-      catch: (cause) => cryptoError(`${algorithm} digest failed`, cause),
-    }),
+  Effect.gen(function* () {
+    const svc = yield* Digest.Digest;
+    return yield* svc.digest(algorithm, data);
+  }).pipe(
+    Effect.provide(Digest.layerWebCrypto),
+    Effect.catchDefect((cause) =>
+      Effect.fail(cryptoError(`${algorithm.name} digest failed`, cause)),
+    ),
   );
-
-// ---------------------------------------------------------------------------
-// Pure-TypeScript MD5 (RFC 1321) — zero dependencies, browser-safe
-// ---------------------------------------------------------------------------
-
-const MD5_SHIFTS = new Uint8Array([
-  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14,
-  20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6,
-  10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-]);
-
-const MD5_K = new Uint32Array([
-  0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-  0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-  0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-  0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-  0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-  0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-  0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-  0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-]);
-
-const leftRotate32 = (value: number, shift: number): number =>
-  ((value << shift) | (value >>> (32 - shift))) >>> 0;
-
-const md5Sync = (data: Uint8Array): Uint8Array => {
-  const originalLen = data.byteLength;
-  const paddedLen = ((originalLen + 8) >> 6) * 64 + 64;
-  const padded = new Uint8Array(paddedLen);
-  padded.set(data);
-  padded[originalLen] = 0x80;
-
-  const view = new DataView(padded.buffer);
-  const bitLenLow = (originalLen * 8) >>> 0;
-  const bitLenHigh = Math.floor((originalLen * 8) / 0x100000000) >>> 0;
-  view.setUint32(paddedLen - 8, bitLenLow, true);
-  view.setUint32(paddedLen - 4, bitLenHigh, true);
-
-  let a0 = 0x67452301;
-  let b0 = 0xefcdab89;
-  let c0 = 0x98badcfe;
-  let d0 = 0x10325476;
-
-  const m = new Uint32Array(16);
-
-  for (let offset = 0; offset < paddedLen; offset += 64) {
-    for (let j = 0; j < 16; j++) {
-      m[j] = view.getUint32(offset + j * 4, true);
-    }
-
-    let a = a0;
-    let b = b0;
-    let c = c0;
-    let d = d0;
-
-    for (let i = 0; i < 64; i++) {
-      let f: number;
-      let g: number;
-      if (i < 16) {
-        f = (b & c) | (~b & d);
-        g = i;
-      } else if (i < 32) {
-        f = (d & b) | (~d & c);
-        g = (5 * i + 1) & 15;
-      } else if (i < 48) {
-        f = b ^ c ^ d;
-        g = (3 * i + 5) & 15;
-      } else {
-        f = c ^ (b | ~d);
-        g = (7 * i) & 15;
-      }
-
-      const temp = d;
-      d = c;
-      c = b;
-      const sum = (a + f + MD5_K[i]! + m[g]!) >>> 0;
-      b = (b + leftRotate32(sum, MD5_SHIFTS[i]!)) >>> 0;
-      a = temp;
-    }
-
-    a0 = (a0 + a) >>> 0;
-    b0 = (b0 + b) >>> 0;
-    c0 = (c0 + c) >>> 0;
-    d0 = (d0 + d) >>> 0;
-  }
-
-  const out = new Uint8Array(16);
-  const outView = new DataView(out.buffer);
-  outView.setUint32(0, a0, true);
-  outView.setUint32(4, b0, true);
-  outView.setUint32(8, c0, true);
-  outView.setUint32(12, d0, true);
-  return out;
-};
 
 // ---------------------------------------------------------------------------
 // Pure-TypeScript RC4 (ARC4 / RFC 6229) — zero dependencies, browser-safe
@@ -191,7 +101,7 @@ const rc4Sync = (key: Uint8Array, data: Uint8Array): Uint8Array => {
 };
 
 // ---------------------------------------------------------------------------
-// WebCrypto AES-CBC & AES-ECB helpers
+// Effect Cipher + WebCrypto AES-CBC & AES-ECB helpers
 // ---------------------------------------------------------------------------
 
 const validateAesKeyAndIv = (
@@ -210,6 +120,9 @@ const validateAesKeyAndIv = (
   }
   return Effect.void;
 };
+
+const effectAesCbcAlgorithm = (key: Uint8Array): Cipher.Algorithm | undefined =>
+  key.byteLength === 16 ? Cipher.aes128Cbc : key.byteLength === 32 ? Cipher.aes256Cbc : undefined;
 
 const webAesCbcEncrypt = (
   key: Uint8Array,
@@ -230,6 +143,20 @@ const webAesCbcEncrypt = (
       if (data.byteLength === 0) {
         return new Uint8Array(0);
       }
+    }
+
+    const algorithm = effectAesCbcAlgorithm(key);
+    if (algorithm !== undefined) {
+      const full = yield* Effect.gen(function* () {
+        const svc = yield* Cipher.Cipher;
+        const cipherKey = yield* Cipher.key(algorithm, key);
+        return yield* svc.encrypt(cipherKey, data, { iv });
+      }).pipe(
+        Effect.provide(cipherLayer),
+        Effect.mapError((cause) => cryptoError("AES-CBC encryption failed", cause)),
+        Effect.catchDefect((cause) => Effect.fail(cryptoError("AES-CBC encryption failed", cause))),
+      );
+      return padding ? full : full.slice(0, data.byteLength);
     }
 
     const subtle = yield* getSubtleCrypto();
@@ -272,6 +199,19 @@ const webAesCbcDecrypt = (
         return yield* Effect.fail(cryptoError("Padded AES-CBC ciphertext cannot be empty"));
       }
       return new Uint8Array(0);
+    }
+
+    const algorithm = effectAesCbcAlgorithm(key);
+    if (padding && algorithm !== undefined) {
+      return yield* Effect.gen(function* () {
+        const svc = yield* Cipher.Cipher;
+        const cipherKey = yield* Cipher.key(algorithm, key);
+        return yield* svc.decrypt(cipherKey, data, { iv });
+      }).pipe(
+        Effect.provide(cipherLayer),
+        Effect.mapError((cause) => cryptoError("AES-CBC decryption failed", cause)),
+        Effect.catchDefect((cause) => Effect.fail(cryptoError("AES-CBC decryption failed", cause))),
+      );
     }
 
     const subtle = yield* getSubtleCrypto();
@@ -368,28 +308,20 @@ const webRandomBytes = (length: number): Effect.Effect<Uint8Array, PdfEncryptedE
   if (length === 0) {
     return Effect.succeed(new Uint8Array(0));
   }
-  const cryptoObj = globalThis.crypto;
-  if (cryptoObj === undefined || typeof cryptoObj.getRandomValues !== "function") {
-    return Effect.fail(cryptoError("WebCrypto getRandomValues is not available in this runtime"));
-  }
-  return Effect.try({
-    try: () => {
-      const out = new Uint8Array(length);
-      for (let offset = 0; offset < length; offset += MAX_RANDOM_CHUNK) {
-        const chunkLen = Math.min(MAX_RANDOM_CHUNK, length - offset);
-        cryptoObj.getRandomValues(out.subarray(offset, offset + chunkLen));
-      }
-      return out;
-    },
-    catch: (cause) => cryptoError("Random byte generation failed", cause),
-  });
+  return Effect.gen(function* () {
+    const svc = yield* SecureRandom.SecureRandom;
+    return yield* svc.randomBytes(length);
+  }).pipe(
+    Effect.provide(SecureRandom.layerWebCrypto),
+    Effect.catchDefect((cause) => Effect.fail(cryptoError("Random byte generation failed", cause))),
+  );
 };
 
 export const webCryptoService: PdfCryptoService = {
-  sha256: (data) => webDigest("SHA-256", data),
-  sha384: (data) => webDigest("SHA-384", data),
-  sha512: (data) => webDigest("SHA-512", data),
-  md5: (data) => Effect.sync(() => md5Sync(data)),
+  sha256: (data) => effectDigest(Digest.sha256, data),
+  sha384: (data) => effectDigest(Digest.sha384, data),
+  sha512: (data) => effectDigest(Digest.sha512, data),
+  md5: (data) => effectDigest(Digest.md5, data),
   rc4: (key, data) =>
     key.byteLength === 0
       ? Effect.fail(cryptoError("RC4 key must not be empty"))

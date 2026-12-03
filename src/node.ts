@@ -1,7 +1,7 @@
 import * as nodeCrypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import { Readable } from "node:stream";
-import { Cause, Data, Effect, Exit, Fiber, Layer, Option, Scope, Stream } from "effect";
+import { Cause, Data, Effect, Exit, Fiber, FileSystem, Layer, Option, Scope, Stream } from "effect";
 import { PdfCrypto, type PdfCryptoService } from "./Crypto.js";
 import { PdfEncryptedError, PdfParseError, PdfSignatureError } from "./Diagnostic.js";
 import type * as Document from "./Document.js";
@@ -22,34 +22,72 @@ export class PdfNodeFsError extends Data.TaggedError("PdfNodeFsError")<{
 }> {}
 
 export const readPdfFile = (path: string): Effect.Effect<Uint8Array, PdfNodeFsError> =>
-  Effect.tryPromise({
-    try: async () => {
-      const buffer = await fs.readFile(path);
-      return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
-    },
-    catch: (cause) =>
-      new PdfNodeFsError({
-        operation: "read",
-        path,
-        message: `Failed to read PDF file at "${path}"`,
-        cause,
+  Effect.serviceOption(FileSystem.FileSystem).pipe(
+    Effect.flatMap(
+      Option.match({
+        onSome: (fsService) =>
+          fsService.readFile(path).pipe(
+            Effect.mapError(
+              (cause) =>
+                new PdfNodeFsError({
+                  operation: "read",
+                  path,
+                  message: `Failed to read PDF file at "${path}"`,
+                  cause,
+                }),
+            ),
+          ),
+        onNone: () =>
+          Effect.tryPromise({
+            try: async () => {
+              const buffer = await fs.readFile(path);
+              return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+            },
+            catch: (cause) =>
+              new PdfNodeFsError({
+                operation: "read",
+                path,
+                message: `Failed to read PDF file at "${path}"`,
+                cause,
+              }),
+          }),
       }),
-  });
+    ),
+  );
 
 export const writePdfFile = (
   path: string,
   bytes: Uint8Array,
 ): Effect.Effect<void, PdfNodeFsError> =>
-  Effect.tryPromise({
-    try: () => fs.writeFile(path, bytes),
-    catch: (cause) =>
-      new PdfNodeFsError({
-        operation: "write",
-        path,
-        message: `Failed to write PDF file at "${path}"`,
-        cause,
+  Effect.serviceOption(FileSystem.FileSystem).pipe(
+    Effect.flatMap(
+      Option.match({
+        onSome: (fsService) =>
+          fsService.writeFile(path, bytes).pipe(
+            Effect.mapError(
+              (cause) =>
+                new PdfNodeFsError({
+                  operation: "write",
+                  path,
+                  message: `Failed to write PDF file at "${path}"`,
+                  cause,
+                }),
+            ),
+          ),
+        onNone: () =>
+          Effect.tryPromise({
+            try: () => fs.writeFile(path, bytes),
+            catch: (cause) =>
+              new PdfNodeFsError({
+                operation: "write",
+                path,
+                message: `Failed to write PDF file at "${path}"`,
+                cause,
+              }),
+          }),
       }),
-  });
+    ),
+  );
 
 export interface NodeReadableOptions {
   readonly highWaterMark?: number | undefined;

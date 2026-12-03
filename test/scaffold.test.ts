@@ -177,7 +177,7 @@ describe("browser bundle", () => {
     const bundle = await rolldown({
       input: path.resolve("src/index.ts"),
       platform: "browser",
-      external: ["effect"],
+      external: [/^effect(\/.*)?$/],
       onwarn: (warning) => {
         warnings.push(warning.message);
       },
