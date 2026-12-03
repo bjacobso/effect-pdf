@@ -478,7 +478,7 @@ describe("Xfa", () => {
       const bundle = await rolldown({
         input: path.resolve("src/Xfa.ts"),
         platform: "browser",
-        external: ["effect"],
+        external: [/^effect(\/.*)?$/],
         onwarn: (warning) => {
           warnings.push(warning.message);
         },

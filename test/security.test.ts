@@ -646,7 +646,7 @@ describe("Security", () => {
         const bundle = await rolldown({
           input: path.resolve(file),
           platform: "browser",
-          external: ["effect"],
+          external: [/^effect(\/.*)?$/],
           onwarn: (warning) => {
             warnings.push(warning.message);
           },

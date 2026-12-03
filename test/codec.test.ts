@@ -502,7 +502,7 @@ describe("browser bundle safety", () => {
     const bundle = await rolldown({
       input: path.resolve("src/Codec.ts"),
       platform: "browser",
-      external: ["effect"],
+      external: [/^effect(\/.*)?$/],
       onwarn: (warning) => {
         warnings.push(warning.message);
       },

@@ -532,7 +532,7 @@ describe("Parser", () => {
     const bundle = await rolldown({
       input: [path.resolve("src/Lexer.ts"), path.resolve("src/Parser.ts")],
       platform: "browser",
-      external: ["effect"],
+      external: [/^effect(\/.*)?$/],
       onwarn: (warning) => {
         warnings.push(warning.message);
       },
