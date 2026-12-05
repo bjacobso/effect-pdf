@@ -101,8 +101,10 @@ export interface Dropdown {
   readonly name: string;
   readonly ref: PdfRef;
   readonly selected?: string | undefined;
+  readonly selectedValues?: ReadonlyArray<string> | undefined;
   readonly options: ReadonlyArray<string>;
   readonly editable: boolean;
+  readonly multiSelect: boolean;
   readonly readOnly: boolean;
   readonly required: boolean;
   readonly widgets: ReadonlyArray<FormWidget>;
@@ -219,8 +221,9 @@ export interface CreateDropdownOptions extends WidgetStyleOptions {
   readonly width: number;
   readonly height: number;
   readonly options: ReadonlyArray<string>;
-  readonly selected?: string | undefined;
+  readonly selected?: string | ReadonlyArray<string> | undefined;
   readonly editable?: boolean | undefined;
+  readonly multiSelect?: boolean | undefined;
   readonly fontSize?: number | undefined;
   readonly readOnly?: boolean | undefined;
   readonly required?: boolean | undefined;
@@ -1024,21 +1027,33 @@ const collectInternalFields = (doc: Document.PdfDocument): ReadonlyArray<Interna
     } else if (ft === "Ch") {
       const options = extractChoiceOptions(doc, optObj);
       if ((flags & FF_COMBO) !== 0) {
-        let selected: string | undefined;
+        const multiSelect = (flags & FF_MULTI_SELECT) !== 0;
+        const selectedValuesList: Array<string> = [];
         if (resolvedV !== undefined) {
           if (isPdfString(resolvedV) || isPdfHexString(resolvedV)) {
-            selected = decodePdfTextString(resolvedV);
-          } else if (isPdfArray(resolvedV) && resolvedV.items.length > 0) {
-            selected = decodePdfTextString(Document.resolve(doc, resolvedV.items[0]));
+            const decoded = decodePdfTextString(resolvedV);
+            if (decoded !== undefined) {
+              selectedValuesList.push(decoded);
+            }
+          } else if (isPdfArray(resolvedV)) {
+            for (const item of resolvedV.items) {
+              const decoded = decodePdfTextString(Document.resolve(doc, item));
+              if (decoded !== undefined) {
+                selectedValuesList.push(decoded);
+              }
+            }
           }
         }
+        const selected = selectedValuesList[0];
         field = {
           _tag: "Dropdown",
           name: qualifiedName,
           ref: nodeObj,
           ...(selected !== undefined ? { selected } : {}),
+          ...(selectedValuesList.length > 0 ? { selectedValues: selectedValuesList } : {}),
           options,
           editable: (flags & FF_EDIT) !== 0,
+          multiSelect,
           readOnly,
           required,
           widgets: formWidgets,
@@ -1804,7 +1819,7 @@ export const getFieldValues: {
             out[field.name] = field.selected;
             break;
           case "Dropdown":
-            out[field.name] = field.selected;
+            out[field.name] = field.multiSelect ? (field.selectedValues ?? []) : field.selected;
             break;
           case "OptionList":
             out[field.name] = field.selected;
@@ -2139,11 +2154,29 @@ export const createDropdown: {
       yield* ensureUniqueFieldName(doc, opts.name);
 
       const editable = opts.editable === true;
-      if (opts.selected !== undefined && !editable && !opts.options.includes(opts.selected)) {
+      const multiSelect = opts.multiSelect === true;
+      const selectedList: ReadonlyArray<string> =
+        opts.selected === undefined
+          ? []
+          : typeof opts.selected === "string"
+            ? [opts.selected]
+            : opts.selected;
+
+      if (!multiSelect && selectedList.length > 1) {
         return yield* failForm(
-          `Selected dropdown option "${opts.selected}" is not in options [${opts.options.join(", ")}] for field "${opts.name}"`,
+          `Dropdown "${opts.name}" does not allow multiple selections`,
           opts.name,
         );
+      }
+      if (!editable) {
+        for (const s of selectedList) {
+          if (!opts.options.includes(s)) {
+            return yield* failForm(
+              `Selected dropdown option "${s}" is not in options [${opts.options.join(", ")}] for field "${opts.name}"`,
+              opts.name,
+            );
+          }
+        }
       }
 
       const pageRef = yield* getPageRefByIndex(doc, opts.pageIndex, opts.name);
@@ -2152,6 +2185,9 @@ export const createDropdown: {
       let flags = FF_COMBO;
       if (editable) {
         flags |= FF_EDIT;
+      }
+      if (multiSelect) {
+        flags |= FF_MULTI_SELECT;
       }
       if (opts.readOnly === true) {
         flags |= FF_READ_ONLY;
@@ -2162,12 +2198,13 @@ export const createDropdown: {
 
       const fontSize = opts.fontSize ?? 12;
       const da = `/Helv ${formatNumber(fontSize)} Tf 0 g`;
+      const displayText = selectedList.length > 0 ? selectedList.join(", ") : undefined;
 
       const [apRef, docWithAp] = generateDropdownAppearance(
         docWithAcro,
         opts.width,
         opts.height,
-        opts.selected,
+        displayText,
         da,
       );
 
@@ -2184,11 +2221,18 @@ export const createDropdown: {
         ["DA", pdfString(da)],
         ["AP", pdfDict([["N", apRef]])],
       ];
-      if (opts.selected !== undefined) {
-        entries.push(["V", pdfString(opts.selected)]);
-        const idx = opts.options.indexOf(opts.selected);
-        if (idx >= 0) {
-          entries.push(["I", pdfArray([pdfNumber(idx)])]);
+      if (selectedList.length === 1 && !multiSelect) {
+        entries.push(["V", pdfString(selectedList[0]!)]);
+      } else if (selectedList.length > 0) {
+        entries.push(["V", pdfArray(selectedList.map((s) => pdfString(s)))]);
+      }
+      if (selectedList.length > 0) {
+        const indices = selectedList
+          .map((s) => opts.options.indexOf(s))
+          .filter((idx) => idx >= 0)
+          .map((idx) => pdfNumber(idx));
+        if (indices.length > 0) {
+          entries.push(["I", pdfArray(indices)]);
         }
       }
       applyWidgetStyling(entries, opts);
@@ -2616,11 +2660,15 @@ export const addWidget: {
           break;
         }
         case "Dropdown": {
+          const displayText =
+            field.selectedValues !== undefined && field.selectedValues.length > 0
+              ? field.selectedValues.join(", ")
+              : field.selected;
           const [apRef, docWithAp] = generateDropdownAppearance(
             current,
             opts.width,
             opts.height,
-            field.selected,
+            displayText,
             record.da,
           );
           current = docWithAp;
@@ -2988,19 +3036,19 @@ export const selectRadio: {
 export const selectDropdown: {
   (
     name: string,
-    option: string,
+    option: string | ReadonlyArray<string>,
   ): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
   (
     doc: Document.PdfDocument,
     name: string,
-    option: string,
+    option: string | ReadonlyArray<string>,
   ): Effect.Effect<Document.PdfDocument, PdfFormError>;
 } = Fn.dual(
   3,
   (
     doc: Document.PdfDocument,
     name: string,
-    option: string,
+    option: string | ReadonlyArray<string>,
   ): Effect.Effect<Document.PdfDocument, PdfFormError> =>
     Effect.gen(function* () {
       const record = yield* findInternalField(doc, name);
@@ -3010,24 +3058,51 @@ export const selectDropdown: {
           name,
         );
       }
-      if (!record.field.editable && !record.field.options.includes(option)) {
-        return yield* failForm(
-          `Invalid option "${option}" for Dropdown "${name}" (valid options: ${record.field.options.join(", ")})`,
-          name,
-        );
+      const field = record.field;
+      const selectedList: ReadonlyArray<string> = typeof option === "string" ? [option] : option;
+
+      if (!field.multiSelect && selectedList.length > 1) {
+        return yield* failForm(`Dropdown "${name}" does not allow multiple selections`, name);
+      }
+      if (!field.editable) {
+        for (const opt of selectedList) {
+          if (!field.options.includes(opt)) {
+            return yield* failForm(
+              `Invalid option "${opt}" for Dropdown "${name}" (valid options: ${field.options.join(", ")})`,
+              name,
+            );
+          }
+        }
       }
 
       let current = doc;
       const nextFieldEntries = new Map(record.dict.entries);
-      nextFieldEntries.set("V", pdfString(option));
-      const idx = record.field.options.indexOf(option);
-      if (idx >= 0) {
-        nextFieldEntries.set("I", pdfArray([pdfNumber(idx)]));
-      } else {
+      if (selectedList.length === 0) {
+        nextFieldEntries.delete("V");
         nextFieldEntries.delete("I");
+      } else if (selectedList.length === 1 && !field.multiSelect) {
+        nextFieldEntries.set("V", pdfString(selectedList[0]!));
+        const idx = field.options.indexOf(selectedList[0]!);
+        if (idx >= 0) {
+          nextFieldEntries.set("I", pdfArray([pdfNumber(idx)]));
+        } else {
+          nextFieldEntries.delete("I");
+        }
+      } else {
+        nextFieldEntries.set("V", pdfArray(selectedList.map((o) => pdfString(o))));
+        const indices = selectedList
+          .map((o) => field.options.indexOf(o))
+          .filter((idx) => idx >= 0)
+          .map((idx) => pdfNumber(idx));
+        if (indices.length > 0) {
+          nextFieldEntries.set("I", pdfArray(indices));
+        } else {
+          nextFieldEntries.delete("I");
+        }
       }
       current = Document.setObject(current, record.ref, pdfDict(nextFieldEntries));
 
+      const displayText = selectedList.length > 0 ? selectedList.join(", ") : undefined;
       for (const widget of record.widgets) {
         const wDictObj = Document.resolve(current, widget.ref);
         if (wDictObj === undefined || !isPdfDict(wDictObj)) {
@@ -3041,7 +3116,7 @@ export const selectDropdown: {
             current,
             rect.width,
             rect.height,
-            option,
+            displayText,
             widgetDa,
           );
           current = docWithAp;
@@ -3187,10 +3262,13 @@ export const fillFields: {
             break;
           }
           case "Dropdown": {
-            if (typeof value !== "string") {
-              return yield* failForm(`Expected string option for Dropdown "${name}"`, name);
+            if (typeof value === "string") {
+              current = yield* selectDropdown(current, name, value);
+            } else if (Array.isArray(value)) {
+              current = yield* selectDropdown(current, name, value);
+            } else {
+              return yield* failForm(`Expected string or string[] for Dropdown "${name}"`, name);
             }
-            current = yield* selectDropdown(current, name, value);
             break;
           }
           case "OptionList": {
@@ -3307,11 +3385,15 @@ const regenerateWidgetAppearance = (
       break;
     }
     case "Dropdown": {
+      const displayText =
+        field.selectedValues !== undefined && field.selectedValues.length > 0
+          ? field.selectedValues.join(", ")
+          : field.selected;
       const [apRef, docWithAp] = generateDropdownAppearance(
         current,
         rect.width,
         rect.height,
-        field.selected,
+        displayText,
         widgetDa,
       );
       current = docWithAp;
@@ -3437,6 +3519,164 @@ export const setReadOnly: {
       const nextFlags = readOnly ? record.ff | FF_READ_ONLY : record.ff & ~FF_READ_ONLY;
       const nextFieldEntries = new Map(record.dict.entries);
       nextFieldEntries.set("Ff", pdfNumber(nextFlags));
+      return Document.setObject(doc, record.ref, pdfDict(nextFieldEntries));
+    }),
+);
+
+/**
+ * Sets or clears the Required flag (`FF_REQUIRED`) on an AcroForm field's `/Ff` entry.
+ */
+export const setRequired: {
+  (
+    name: string,
+    required: boolean,
+  ): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
+  (
+    doc: Document.PdfDocument,
+    name: string,
+    required: boolean,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError>;
+} = Fn.dual(
+  3,
+  (
+    doc: Document.PdfDocument,
+    name: string,
+    required: boolean,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+    Effect.gen(function* () {
+      const record = yield* findInternalField(doc, name);
+      const nextFlags = required ? record.ff | FF_REQUIRED : record.ff & ~FF_REQUIRED;
+      const nextFieldEntries = new Map(record.dict.entries);
+      nextFieldEntries.set("Ff", pdfNumber(nextFlags));
+      return Document.setObject(doc, record.ref, pdfDict(nextFieldEntries));
+    }),
+);
+
+/**
+ * Updates the `/Rect` of a specific widget annotation belonging to an AcroForm field
+ * and refreshes (or clears, for signature fields) its `/AP` appearance stream to match
+ * the new geometry.
+ */
+export const setWidgetRect: {
+  (
+    name: string,
+    widgetIndex: number,
+    rect: Page.PageBox,
+  ): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
+  (
+    doc: Document.PdfDocument,
+    name: string,
+    widgetIndex: number,
+    rect: Page.PageBox,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError>;
+} = Fn.dual(
+  4,
+  (
+    doc: Document.PdfDocument,
+    name: string,
+    widgetIndex: number,
+    rect: Page.PageBox,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+    Effect.gen(function* () {
+      yield* validateRect(rect.x, rect.y, rect.width, rect.height, name);
+      const record = yield* findInternalField(doc, name);
+      if (
+        !Number.isInteger(widgetIndex) ||
+        widgetIndex < 0 ||
+        widgetIndex >= record.widgets.length
+      ) {
+        return yield* failForm(
+          `Widget index ${widgetIndex} is out of bounds for field "${name}" (field has ${record.widgets.length} widgets)`,
+          name,
+        );
+      }
+      const widget = record.widgets[widgetIndex]!;
+      const wDictObj = Document.resolve(doc, widget.ref);
+      if (wDictObj === undefined || !isPdfDict(wDictObj)) {
+        return yield* failForm(
+          `Widget ${widgetIndex} for field "${name}" is not a valid dictionary`,
+          name,
+        );
+      }
+
+      const nextWidgetEntries = new Map(wDictObj.entries);
+      nextWidgetEntries.set("Rect", rectToPdfArray(rect.x, rect.y, rect.width, rect.height));
+      if (record.field._tag === "SignatureField") {
+        nextWidgetEntries.delete("AP");
+        return Document.setObject(doc, widget.ref, pdfDict(nextWidgetEntries));
+      }
+
+      const current = Document.setObject(doc, widget.ref, pdfDict(nextWidgetEntries));
+      return regenerateWidgetAppearance(current, record, widgetIndex, widget.ref);
+    }),
+);
+
+/**
+ * Reads an arbitrary dictionary entry by key from an AcroForm field dictionary.
+ * Returns `undefined` if the key is not present on the field dictionary.
+ */
+export const getFieldEntry: {
+  (
+    name: string,
+    key: string,
+  ): (doc: Document.PdfDocument) => Effect.Effect<PdfObject | undefined, PdfFormError>;
+  (
+    doc: Document.PdfDocument,
+    name: string,
+    key: string,
+  ): Effect.Effect<PdfObject | undefined, PdfFormError>;
+} = Fn.dual(
+  3,
+  (
+    doc: Document.PdfDocument,
+    name: string,
+    key: string,
+  ): Effect.Effect<PdfObject | undefined, PdfFormError> =>
+    Effect.gen(function* () {
+      if (key.trim().length === 0) {
+        return yield* failForm(`Field entry key cannot be empty for field "${name}"`, name);
+      }
+      const record = yield* findInternalField(doc, name);
+      const entry = record.dict.entries.get(key);
+      return entry !== undefined ? Document.resolve(doc, entry) : undefined;
+    }),
+);
+
+/**
+ * Writes or deletes (when `value` is `undefined`) a dictionary entry on an AcroForm
+ * field dictionary without clobbering other entries.
+ */
+export const setFieldEntry: {
+  (
+    name: string,
+    key: string,
+    value: PdfObject | undefined,
+  ): (doc: Document.PdfDocument) => Effect.Effect<Document.PdfDocument, PdfFormError>;
+  (
+    doc: Document.PdfDocument,
+    name: string,
+    key: string,
+    value: PdfObject | undefined,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError>;
+} = Fn.dual(
+  (args) => Document.isPdfDocument(args[0]),
+  (
+    doc: Document.PdfDocument,
+    name: string,
+    key: string,
+    value: PdfObject | undefined,
+  ): Effect.Effect<Document.PdfDocument, PdfFormError> =>
+    Effect.gen(function* () {
+      if (key.trim().length === 0) {
+        return yield* failForm(`Field entry key cannot be empty for field "${name}"`, name);
+      }
+      const record = yield* findInternalField(doc, name);
+      const nextFieldEntries = new Map(record.dict.entries);
+      if (value === undefined) {
+        nextFieldEntries.delete(key);
+      } else {
+        nextFieldEntries.set(key, value);
+      }
       return Document.setObject(doc, record.ref, pdfDict(nextFieldEntries));
     }),
 );
@@ -3938,7 +4178,11 @@ const ensureWidgetAppearanceStream = (
       return [isOn ? onRef : offRef, nextDoc] as const;
     }
     case "Dropdown": {
-      return generateDropdownAppearance(doc, rect.width, rect.height, field.selected, widgetDa);
+      const displayText =
+        field.selectedValues !== undefined && field.selectedValues.length > 0
+          ? field.selectedValues.join(", ")
+          : field.selected;
+      return generateDropdownAppearance(doc, rect.width, rect.height, displayText, widgetDa);
     }
     case "OptionList": {
       return generateOptionListAppearance(

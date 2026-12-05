@@ -15,9 +15,12 @@ import * as Form from "../src/Form.js";
 import {
   isPdfArray,
   isPdfDict,
+  isPdfHexString,
   isPdfName,
+  isPdfNumber,
   isPdfRef,
   isPdfStream,
+  isPdfString,
   pdfArray,
   pdfDict,
   pdfHexString,
@@ -973,5 +976,375 @@ describe("AcroForm XFA-only detection", () => {
 
     const flattened = await Effect.runPromise(Form.flatten(filled));
     expect(await Effect.runPromise(Form.getFields(flattened))).toEqual([]);
+  });
+});
+
+describe("AcroForm field mutators (setRequired, setWidgetRect, field entries, multi-select Dropdown)", () => {
+  it("toggles FF_REQUIRED via setRequired (data-first & pipeable), preserves other flags, and round-trips", async () => {
+    const base = await Effect.runPromise(
+      pipe(
+        Document.create(),
+        Effect.flatMap(
+          Form.createTextField({
+            name: "notes",
+            pageIndex: 0,
+            x: 50,
+            y: 700,
+            width: 200,
+            height: 60,
+            multiline: true,
+            readOnly: true,
+            required: false,
+            value: "Keep flags",
+          }),
+        ),
+      ),
+    );
+
+    // Enable required (data-first)
+    const reqOn = await Effect.runPromise(Form.setRequired(base, "notes", true));
+    const tfOn = await Effect.runPromise(Form.getTextField(reqOn, "notes"));
+    expect(tfOn.required).toBe(true);
+    expect(tfOn.readOnly).toBe(true);
+    expect(tfOn.multiline).toBe(true);
+    expect(tfOn.value).toBe("Keep flags");
+
+    // Round-trip save -> load with required: true
+    const bytesOn = await Effect.runPromise(Document.save(reqOn));
+    const reloadedOn = await Effect.runPromise(Document.load(bytesOn));
+    const reloadedTfOn = await Effect.runPromise(Form.getTextField(reloadedOn, "notes"));
+    expect(reloadedTfOn.required).toBe(true);
+    expect(reloadedTfOn.readOnly).toBe(true);
+    expect(reloadedTfOn.multiline).toBe(true);
+
+    // Disable required (pipeable)
+    const reqOff = await Effect.runPromise(pipe(reloadedOn, Form.setRequired("notes", false)));
+    const bytesOff = await Effect.runPromise(Document.save(reqOff));
+    const reloadedOff = await Effect.runPromise(Document.load(bytesOff));
+    const reloadedTfOff = await Effect.runPromise(Form.getTextField(reloadedOff, "notes"));
+    expect(reloadedTfOff.required).toBe(false);
+    expect(reloadedTfOff.readOnly).toBe(true);
+    expect(reloadedTfOff.multiline).toBe(true);
+
+    // Missing field fails with PdfFormError
+    await expectFormError(Form.setRequired(base, "missing", true), "missing");
+  });
+
+  it("updates widget /Rect in place and refreshes /AP via setWidgetRect, including multi-widget fields and round-trip", async () => {
+    const base = await Effect.runPromise(
+      pipe(
+        Document.create(),
+        Effect.flatMap(
+          Form.createTextField({
+            name: "title",
+            pageIndex: 0,
+            x: 50,
+            y: 700,
+            width: 150,
+            height: 24,
+            value: "Resize me",
+          }),
+        ),
+        Effect.flatMap(
+          Form.createRadioGroup({
+            name: "tier",
+            options: [
+              { value: "Basic", pageIndex: 0, x: 50, y: 640, width: 16, height: 16 },
+              { value: "Pro", pageIndex: 0, x: 100, y: 640, width: 16, height: 16 },
+            ],
+            selected: "Pro",
+          }),
+        ),
+        Effect.flatMap(
+          Form.createSignatureField({
+            name: "sig",
+            pageIndex: 0,
+            x: 50,
+            y: 550,
+            width: 180,
+            height: 50,
+          }),
+        ),
+      ),
+    );
+
+    // Resize merged TextField widget 0 (data-first) and RadioGroup widget 1 (pipeable)
+    const resized = await Effect.runPromise(
+      pipe(
+        Form.setWidgetRect(base, "title", 0, { x: 80, y: 680, width: 260, height: 36 }),
+        Effect.flatMap(Form.setWidgetRect("tier", 1, { x: 140, y: 620, width: 24, height: 24 })),
+        Effect.flatMap(Form.setWidgetRect("sig", 0, { x: 60, y: 500, width: 220, height: 60 })),
+      ),
+    );
+
+    // Verify in-memory and after save -> load round-trip
+    const saved = await Effect.runPromise(Document.save(resized));
+    const reloaded = await Effect.runPromise(Document.load(saved));
+
+    const tf = await Effect.runPromise(Form.getTextField(reloaded, "title"));
+    expect(tf.rect).toEqual({ x: 80, y: 680, width: 260, height: 36 });
+    expect(tf.widgets[0]?.rect).toEqual([80, 680, 340, 716]);
+
+    // Verify /AP BBox matches new geometry
+    const tfWidgetDict = Document.resolve(reloaded, tf.widgets[0]!.ref);
+    expect(tfWidgetDict !== undefined && isPdfDict(tfWidgetDict)).toBe(true);
+    if (tfWidgetDict !== undefined && isPdfDict(tfWidgetDict)) {
+      const apDict = Document.resolve(reloaded, tfWidgetDict.entries.get("AP"));
+      expect(apDict !== undefined && isPdfDict(apDict)).toBe(true);
+      if (apDict !== undefined && isPdfDict(apDict)) {
+        const nStream = Document.resolve(reloaded, apDict.entries.get("N"));
+        expect(nStream !== undefined && isPdfStream(nStream)).toBe(true);
+        if (nStream !== undefined && isPdfStream(nStream)) {
+          const bbox = Document.resolve(reloaded, nStream.dict.entries.get("BBox"));
+          expect(bbox !== undefined && isPdfArray(bbox)).toBe(true);
+          if (bbox !== undefined && isPdfArray(bbox)) {
+            const nums = bbox.items.map((item) => {
+              const r = Document.resolve(reloaded, item);
+              return r !== undefined && isPdfNumber(r) ? r.value : -1;
+            });
+            expect(nums).toEqual([0, 0, 260, 36]);
+          }
+        }
+      }
+    }
+
+    // Verify RadioGroup widget 0 untouched and widget 1 resized
+    const rg = await Effect.runPromise(Form.getRadioGroup(reloaded, "tier"));
+    expect(rg.widgets[0]?.rect).toEqual([50, 640, 66, 656]);
+    expect(rg.widgets[1]?.rect).toEqual([140, 620, 164, 644]);
+    expect(rg.selected).toBe("Pro");
+
+    // Verify SignatureField widget resized
+    const sig = await Effect.runPromise(Form.getSignatureField(reloaded, "sig"));
+    expect(sig.widgets[0]?.rect).toEqual([60, 500, 280, 560]);
+
+    // Error cases: missing field, out-of-bounds/non-integer widgetIndex, invalid rect
+    await expectFormError(
+      Form.setWidgetRect(base, "noSuchField", 0, { x: 0, y: 0, width: 10, height: 10 }),
+      "noSuchField",
+    );
+    await expectFormError(
+      Form.setWidgetRect(base, "title", -1, { x: 0, y: 0, width: 10, height: 10 }),
+      "title",
+    );
+    await expectFormError(
+      Form.setWidgetRect(base, "title", 1, { x: 0, y: 0, width: 10, height: 10 }),
+      "title",
+    );
+    await expectFormError(
+      Form.setWidgetRect(base, "tier", 0.5, { x: 0, y: 0, width: 10, height: 10 }),
+      "tier",
+    );
+    await expectFormError(
+      Form.setWidgetRect(base, "title", 0, { x: 0, y: 0, width: 0, height: 10 }),
+      "title",
+    );
+    await expectFormError(
+      Form.setWidgetRect(base, "title", 0, { x: 0, y: 0, width: 10, height: -5 }),
+      "title",
+    );
+    await expectFormError(
+      Form.setWidgetRect(base, "title", 0, { x: Number.NaN, y: 0, width: 10, height: 10 }),
+      "title",
+    );
+  });
+
+  it("reads, writes, deletes, and round-trips custom entries via getFieldEntry / setFieldEntry without clobbering other entries", async () => {
+    const base = await Effect.runPromise(
+      pipe(
+        Document.create(),
+        Effect.flatMap(
+          Form.createTextField({
+            name: "accountId",
+            pageIndex: 0,
+            x: 50,
+            y: 700,
+            width: 200,
+            height: 24,
+            value: "ACC-42",
+          }),
+        ),
+      ),
+    );
+
+    // Missing key returns undefined
+    expect(
+      await Effect.runPromise(Form.getFieldEntry(base, "accountId", "CustomMeta")),
+    ).toBeUndefined();
+
+    const metaBytes = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x01, 0x23]);
+    const withEntries = await Effect.runPromise(
+      pipe(
+        Form.setFieldEntry(base, "accountId", "CustomMeta", pdfHexString(metaBytes)),
+        Effect.flatMap(Form.setFieldEntry("accountId", "CustomTag", pdfString("v1"))),
+      ),
+    );
+
+    // Round-trip save -> load
+    const saved = await Effect.runPromise(Document.save(withEntries));
+    const reloaded = await Effect.runPromise(Document.load(saved));
+
+    // Existing field properties are preserved
+    const tf = await Effect.runPromise(Form.getTextField(reloaded, "accountId"));
+    expect(tf.value).toBe("ACC-42");
+
+    // Read custom entries (data-first & pipeable)
+    const metaObj = await Effect.runPromise(
+      Form.getFieldEntry(reloaded, "accountId", "CustomMeta"),
+    );
+    expect(metaObj !== undefined && isPdfHexString(metaObj)).toBe(true);
+    if (metaObj !== undefined && isPdfHexString(metaObj)) {
+      expect(Array.from(metaObj.bytes)).toEqual(Array.from(metaBytes));
+    }
+
+    const tagObj = await Effect.runPromise(
+      pipe(reloaded, Form.getFieldEntry("accountId", "CustomTag")),
+    );
+    expect(tagObj !== undefined && isPdfString(tagObj) && tagObj.value).toBe("v1");
+
+    // Delete CustomMeta via undefined without clobbering CustomTag or /V
+    const afterDelete = await Effect.runPromise(
+      pipe(reloaded, Form.setFieldEntry("accountId", "CustomMeta", undefined)),
+    );
+    const savedDeleted = await Effect.runPromise(Document.save(afterDelete));
+    const reloadedDeleted = await Effect.runPromise(Document.load(savedDeleted));
+
+    expect(
+      await Effect.runPromise(Form.getFieldEntry(reloadedDeleted, "accountId", "CustomMeta")),
+    ).toBeUndefined();
+    const survivingTag = await Effect.runPromise(
+      Form.getFieldEntry(reloadedDeleted, "accountId", "CustomTag"),
+    );
+    expect(survivingTag !== undefined && isPdfString(survivingTag) && survivingTag.value).toBe(
+      "v1",
+    );
+    expect((await Effect.runPromise(Form.getTextField(reloadedDeleted, "accountId"))).value).toBe(
+      "ACC-42",
+    );
+
+    // Error cases: missing field, empty key
+    await expectFormError(Form.getFieldEntry(base, "missing", "CustomMeta"), "missing");
+    await expectFormError(
+      Form.setFieldEntry(base, "missing", "CustomMeta", pdfString("x")),
+      "missing",
+    );
+    await expectFormError(Form.getFieldEntry(base, "accountId", ""), "accountId");
+    await expectFormError(Form.setFieldEntry(base, "accountId", "  ", pdfString("x")), "accountId");
+  });
+
+  it("supports Dropdown multi-select parity with backwards-compatible selected and round-trip", async () => {
+    const base = await Effect.runPromise(
+      pipe(
+        Document.create(),
+        Effect.flatMap(
+          Form.createDropdown({
+            name: "singleColor",
+            pageIndex: 0,
+            x: 50,
+            y: 700,
+            width: 160,
+            height: 24,
+            options: ["Red", "Green", "Blue"],
+            selected: "Red",
+          }),
+        ),
+        Effect.flatMap(
+          Form.createDropdown({
+            name: "multiTags",
+            pageIndex: 0,
+            x: 50,
+            y: 650,
+            width: 180,
+            height: 24,
+            options: ["Alpha", "Beta", "Gamma", "Delta"],
+            selected: ["Alpha", "Gamma"],
+            multiSelect: true,
+          }),
+        ),
+      ),
+    );
+
+    // Initial readback
+    const singleDd = await Effect.runPromise(Form.getDropdown(base, "singleColor"));
+    expect(singleDd.multiSelect).toBe(false);
+    expect(singleDd.selected).toBe("Red");
+    expect(singleDd.selectedValues).toEqual(["Red"]);
+
+    const multiDd = await Effect.runPromise(Form.getDropdown(base, "multiTags"));
+    expect(multiDd.multiSelect).toBe(true);
+    expect(multiDd.selected).toBe("Alpha");
+    expect(multiDd.selectedValues).toEqual(["Alpha", "Gamma"]);
+
+    // Mutate multi-select dropdown with array (pipeable) and single string (data-first)
+    const updated = await Effect.runPromise(
+      pipe(
+        base,
+        Form.selectDropdown("multiTags", ["Beta", "Delta"]),
+        Effect.flatMap(Form.selectDropdown("singleColor", "Blue")),
+      ),
+    );
+
+    const values = await Effect.runPromise(Form.getFieldValues(updated));
+    expect(values).toEqual({
+      singleColor: "Blue",
+      multiTags: ["Beta", "Delta"],
+    });
+
+    // Save -> reload in effect-pdf and verify in pdf-lib
+    const savedBytes = await Effect.runPromise(Document.save(updated));
+    const reloaded = await Effect.runPromise(Document.load(savedBytes));
+
+    const reloadedMulti = await Effect.runPromise(Form.getDropdown(reloaded, "multiTags"));
+    expect(reloadedMulti.multiSelect).toBe(true);
+    expect(reloadedMulti.selected).toBe("Beta");
+    expect(reloadedMulti.selectedValues).toEqual(["Beta", "Delta"]);
+
+    const pdfLibDoc = await PDFDocument.load(savedBytes);
+    const plMulti = pdfLibDoc.getForm().getDropdown("multiTags");
+    expect(plMulti.isMultiselect()).toBe(true);
+    expect(plMulti.getSelected()).toEqual(["Beta", "Delta"]);
+
+    // Selecting single string or empty array on multi-select dropdown
+    const singleOnMulti = await Effect.runPromise(
+      Form.selectDropdown(reloaded, "multiTags", "Gamma"),
+    );
+    const ddSingleOnMulti = await Effect.runPromise(Form.getDropdown(singleOnMulti, "multiTags"));
+    expect(ddSingleOnMulti.selected).toBe("Gamma");
+    expect(ddSingleOnMulti.selectedValues).toEqual(["Gamma"]);
+
+    const clearedMulti = await Effect.runPromise(
+      Form.selectDropdown(singleOnMulti, "multiTags", []),
+    );
+    const ddCleared = await Effect.runPromise(Form.getDropdown(clearedMulti, "multiTags"));
+    expect(ddCleared.selected).toBeUndefined();
+    expect(ddCleared.selectedValues).toBeUndefined();
+
+    // fillFields also accepts string[] for multi-select dropdown
+    const filled = await Effect.runPromise(
+      Form.fillFields(clearedMulti, { multiTags: ["Alpha", "Delta"] }),
+    );
+    const ddFilled = await Effect.runPromise(Form.getDropdown(filled, "multiTags"));
+    expect(ddFilled.selectedValues).toEqual(["Alpha", "Delta"]);
+
+    // Error cases: multi-value on single-select dropdown, invalid option in multi-select
+    await expectFormError(Form.selectDropdown(base, "singleColor", ["Red", "Blue"]), "singleColor");
+    await expectFormError(
+      Form.selectDropdown(base, "multiTags", ["Alpha", "Invalid"]),
+      "multiTags",
+    );
+    await expectFormError(
+      Form.createDropdown(base, {
+        name: "badSingle",
+        pageIndex: 0,
+        x: 50,
+        y: 600,
+        width: 120,
+        height: 24,
+        options: ["A", "B"],
+        selected: ["A", "B"],
+        multiSelect: false,
+      }),
+      "badSingle",
+    );
   });
 });
