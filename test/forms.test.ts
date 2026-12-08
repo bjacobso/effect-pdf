@@ -1348,3 +1348,132 @@ describe("AcroForm field mutators (setRequired, setWidgetRect, field entries, mu
     );
   });
 });
+
+describe("TextField appearance generation", () => {
+  const getAppearanceText = (
+    doc: Document.PdfDocument,
+    fieldRef: ReturnType<typeof Document.allocateObject>[0],
+  ): string => {
+    const fieldDict = Document.resolve(doc, fieldRef);
+    expect(fieldDict !== undefined && isPdfDict(fieldDict)).toBe(true);
+    const apDict = Document.resolve(
+      doc,
+      (fieldDict as ReturnType<typeof pdfDict>).entries.get("AP"),
+    );
+    expect(apDict !== undefined && isPdfDict(apDict)).toBe(true);
+    const normal = Document.resolve(doc, (apDict as ReturnType<typeof pdfDict>).entries.get("N"));
+    expect(normal !== undefined && isPdfStream(normal)).toBe(true);
+    return new TextDecoder().decode((normal as ReturnType<typeof pdfStream>).data);
+  };
+
+  it("auto-fits single-line font size by widget width when fontSize is 0", async () => {
+    const doc = await Effect.runPromise(
+      Effect.gen(function* () {
+        const d0 = yield* Document.create();
+        const d1 = yield* Page.addPage(d0);
+        return yield* Form.createTextField(d1, {
+          name: "narrow",
+          pageIndex: 0,
+          x: 50,
+          y: 700,
+          width: 60,
+          height: 20,
+          fontSize: 0,
+        });
+      }),
+    );
+
+    const shortDoc = await Effect.runPromise(Form.setText(doc, "narrow", "Hi"));
+    const shortField = await Effect.runPromise(Form.getTextField(shortDoc, "narrow"));
+    const shortAp = getAppearanceText(shortDoc, shortField.ref);
+    const shortSize = Number(/\/Helv\s+([0-9.]+)\s+Tf/.exec(shortAp)?.[1]);
+    expect(shortSize).toBe(12);
+
+    const longDoc = await Effect.runPromise(Form.setText(doc, "narrow", "Alexander Bartholomew"));
+    const longField = await Effect.runPromise(Form.getTextField(longDoc, "narrow"));
+    const longAp = getAppearanceText(longDoc, longField.ref);
+    const longSize = Number(/\/Helv\s+([0-9.]+)\s+Tf/.exec(longAp)?.[1]);
+    expect(longSize).toBeGreaterThanOrEqual(4);
+    expect(longSize).toBeLessThan(8);
+  });
+
+  it("keeps text field appearance transparent unless widget /MK specifies /BG or /BC", async () => {
+    const doc = await Effect.runPromise(
+      Effect.gen(function* () {
+        const d0 = yield* Document.create();
+        const d1 = yield* Page.addPage(d0);
+        return yield* Form.createTextField(d1, {
+          name: "plain",
+          pageIndex: 0,
+          x: 50,
+          y: 700,
+          width: 150,
+          height: 20,
+          value: "Jane Doe",
+        });
+      }),
+    );
+
+    const plainField = await Effect.runPromise(Form.getTextField(doc, "plain"));
+    const plainAp = getAppearanceText(doc, plainField.ref);
+    expect(plainAp).not.toContain("re f");
+    expect(plainAp).not.toContain("re S");
+
+    // Add /MK with /BG and /BC on the widget and regenerate via setText
+    const widgetDict = Document.resolve(doc, plainField.ref) as ReturnType<typeof pdfDict>;
+    const nextEntries = new Map(widgetDict.entries);
+    nextEntries.set(
+      "MK",
+      pdfDict([
+        ["BG", pdfArray([pdfNumber(1), pdfNumber(1), pdfNumber(0.9)])],
+        ["BC", pdfArray([pdfNumber(0.2)])],
+      ]),
+    );
+    const styledDoc = await Effect.runPromise(
+      Form.setText(
+        Document.setObject(doc, plainField.ref, pdfDict(nextEntries)),
+        "plain",
+        "Jane Doe",
+      ),
+    );
+    const styledAp = getAppearanceText(styledDoc, plainField.ref);
+    expect(styledAp).toContain("1 1 0.9 rg");
+    expect(styledAp).toContain("re f");
+    expect(styledAp).toContain("0.2 G");
+    expect(styledAp).toContain("re S");
+  });
+
+  it("word-wraps multiline text fields to widget width and auto-fits height when fontSize is 0", async () => {
+    const doc = await Effect.runPromise(
+      Effect.gen(function* () {
+        const d0 = yield* Document.create();
+        const d1 = yield* Page.addPage(d0);
+        return yield* Form.createTextField(d1, {
+          name: "notes",
+          pageIndex: 0,
+          x: 50,
+          y: 600,
+          width: 80,
+          height: 36,
+          multiline: true,
+          fontSize: 0,
+        });
+      }),
+    );
+
+    const filled = await Effect.runPromise(
+      Form.setText(
+        doc,
+        "notes",
+        "The quick brown fox jumps over the lazy dog in a narrow multiline box",
+      ),
+    );
+    const field = await Effect.runPromise(Form.getTextField(filled, "notes"));
+    const ap = getAppearanceText(filled, field.ref);
+    const tjMatches = ap.match(/\) Tj/g) ?? [];
+    expect(tjMatches.length).toBeGreaterThan(2);
+    const fontSize = Number(/\/Helv\s+([0-9.]+)\s+Tf/.exec(ap)?.[1]);
+    expect(fontSize).toBeGreaterThanOrEqual(4);
+    expect(fontSize).toBeLessThan(10);
+  });
+});

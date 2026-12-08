@@ -25,6 +25,12 @@ import {
   type PdfRef,
 } from "./Object.js";
 import * as Page from "./Page.js";
+import {
+  encodeWinAnsi,
+  getStandardCharWidth,
+  isStandardFontName,
+  type StandardFontName,
+} from "./StandardFonts.js";
 
 const textEncoder = new TextEncoder();
 
@@ -1428,14 +1434,232 @@ const makeAppearanceStream = (
   return Document.allocateObject(doc, pdfStream(streamDict, data));
 };
 
-const computeFontSize = (requestedSize: number, height: number, multiline: boolean): number => {
+const FONT_NAME_ALIASES: Readonly<Record<string, StandardFontName>> = {
+  Helv: "Helvetica",
+  HeBo: "Helvetica-Bold",
+  HeOb: "Helvetica-Oblique",
+  HeBI: "Helvetica-BoldOblique",
+  TiRo: "Times-Roman",
+  TiBo: "Times-Bold",
+  TiIt: "Times-Italic",
+  TiBI: "Times-BoldItalic",
+  Cour: "Courier",
+  CoBo: "Courier-Bold",
+  CoOb: "Courier-Oblique",
+  CoBI: "Courier-BoldOblique",
+  Symb: "Symbol",
+  ZaDb: "ZapfDingbats",
+};
+
+const resolveMetricsFontName = (
+  doc: Document.PdfDocument,
+  fontRef: PdfRef,
+  fontName: string,
+): StandardFontName => {
+  const fontObj = Document.resolve(doc, fontRef);
+  if (fontObj !== undefined && isPdfDict(fontObj)) {
+    const baseFontObj = Document.resolve(doc, fontObj.entries.get("BaseFont"));
+    if (baseFontObj !== undefined && isPdfName(baseFontObj)) {
+      const stripped = baseFontObj.value.replace(/^[A-Z]{6}\+/, "");
+      if (isStandardFontName(stripped)) return stripped;
+      const alias = FONT_NAME_ALIASES[stripped];
+      if (alias !== undefined) return alias;
+    }
+  }
+  if (isStandardFontName(fontName)) return fontName;
+  return FONT_NAME_ALIASES[fontName] ?? "Helvetica";
+};
+
+const measureAppearanceTextWidth = (
+  text: string,
+  fontSize: number,
+  fontName: StandardFontName,
+): number => {
+  const bytes = encodeWinAnsi(text);
+  let total = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    total += getStandardCharWidth(fontName, bytes[i]!);
+  }
+  return (total * fontSize) / 1000;
+};
+
+const wrapAppearanceText = (
+  value: string,
+  maxWidth: number,
+  fontSize: number,
+  fontName: StandardFontName,
+): ReadonlyArray<string> => {
+  const paragraphs = value.split(/\r\n|\r|\n/);
+  if (maxWidth <= 0) return paragraphs;
+  const wrapped: Array<string> = [];
+  for (const paragraph of paragraphs) {
+    if (paragraph.length === 0) {
+      wrapped.push("");
+      continue;
+    }
+    if (measureAppearanceTextWidth(paragraph, fontSize, fontName) <= maxWidth) {
+      wrapped.push(paragraph);
+      continue;
+    }
+    const words = paragraph.split(/(\s+)/).filter((part) => part.length > 0);
+    let current = "";
+    for (const part of words) {
+      const isSpace = /^\s+$/.test(part);
+      if (current.length === 0) {
+        if (isSpace) continue;
+        if (measureAppearanceTextWidth(part, fontSize, fontName) <= maxWidth) {
+          current = part;
+        } else {
+          // Break a single overlong word across lines by character
+          let chunk = "";
+          for (const ch of part) {
+            const candidate = chunk + ch;
+            if (
+              chunk.length > 0 &&
+              measureAppearanceTextWidth(candidate, fontSize, fontName) > maxWidth
+            ) {
+              wrapped.push(chunk);
+              chunk = ch;
+            } else {
+              chunk = candidate;
+            }
+          }
+          current = chunk;
+        }
+      } else {
+        const candidate = current + part;
+        if (measureAppearanceTextWidth(candidate, fontSize, fontName) <= maxWidth) {
+          current = candidate;
+        } else {
+          wrapped.push(current.trimEnd());
+          if (isSpace) {
+            current = "";
+          } else if (measureAppearanceTextWidth(part, fontSize, fontName) <= maxWidth) {
+            current = part;
+          } else {
+            let chunk = "";
+            for (const ch of part) {
+              const nextChunk = chunk + ch;
+              if (
+                chunk.length > 0 &&
+                measureAppearanceTextWidth(nextChunk, fontSize, fontName) > maxWidth
+              ) {
+                wrapped.push(chunk);
+                chunk = ch;
+              } else {
+                chunk = nextChunk;
+              }
+            }
+            current = chunk;
+          }
+        }
+      }
+    }
+    if (current.length > 0) {
+      wrapped.push(current.trimEnd());
+    }
+  }
+  return wrapped;
+};
+
+const computeFontSize = (
+  requestedSize: number,
+  height: number,
+  multiline: boolean,
+  width?: number,
+  value?: string,
+  metricsFont: StandardFontName = "Helvetica",
+): number => {
   if (requestedSize > 0) {
     return requestedSize;
   }
+  const padding = 2;
+  const availableWidth = width !== undefined ? Math.max(1, width - padding * 2 - 2) : undefined;
+  const availableHeight = Math.max(1, height - padding * 2);
+
   if (multiline) {
-    return 10;
+    let size = Math.min(10, Math.max(4, Math.floor(availableHeight * 0.8 * 2) / 2));
+    if (availableWidth !== undefined && value !== undefined && value.length > 0) {
+      while (size > 4) {
+        const lines = wrapAppearanceText(value, availableWidth, size, metricsFont);
+        if (lines.length * size * 1.2 <= availableHeight) break;
+        size = Math.max(4, Math.round((size - 0.5) * 10) / 10);
+      }
+    }
+    return size;
   }
-  return Math.max(6, Math.min(12, Math.floor(height * 0.65)));
+
+  const heightMax = Math.max(4, Math.min(12, Math.floor(height * 0.65)));
+  if (availableWidth !== undefined && value !== undefined && value.length > 0) {
+    const unitWidth = measureAppearanceTextWidth(value, 1, metricsFont);
+    if (unitWidth > 0) {
+      const widthFit = Math.floor((availableWidth / unitWidth) * 10) / 10;
+      return Math.max(4, Math.min(heightMax, widthFit));
+    }
+  }
+  return heightMax;
+};
+
+const extractColorNumbers = (
+  doc: Document.PdfDocument,
+  obj: PdfObject | undefined,
+): ReadonlyArray<number> | undefined => {
+  const resolved = Document.resolve(doc, obj);
+  if (resolved === undefined || !isPdfArray(resolved)) return undefined;
+  const nums: Array<number> = [];
+  for (const item of resolved.items) {
+    const val = Document.resolve(doc, item);
+    if (val === undefined || !isPdfNumber(val)) return undefined;
+    nums.push(val.value);
+  }
+  if (nums.length === 1 || nums.length === 3 || nums.length === 4) return nums;
+  return undefined;
+};
+
+const formatColorOp = (nums: ReadonlyArray<number>, stroke: boolean): string => {
+  const formatted = nums.map(formatNumber).join(" ");
+  if (nums.length === 1) return `${formatted} ${stroke ? "G" : "g"}`;
+  if (nums.length === 3) return `${formatted} ${stroke ? "RG" : "rg"}`;
+  return `${formatted} ${stroke ? "K" : "k"}`;
+};
+
+const buildWidgetBoxOps = (
+  doc: Document.PdfDocument,
+  width: number,
+  height: number,
+  widgetDict?: PdfDict,
+): ReadonlyArray<string> => {
+  if (widgetDict === undefined) return [];
+  const mkObj = Document.resolve(doc, widgetDict.entries.get("MK"));
+  if (mkObj === undefined || !isPdfDict(mkObj)) return [];
+
+  const bg = extractColorNumbers(doc, mkObj.entries.get("BG"));
+  const bc = extractColorNumbers(doc, mkObj.entries.get("BC"));
+  if (bg === undefined && bc === undefined) return [];
+
+  let borderWidth = 1;
+  const bsObj = Document.resolve(doc, widgetDict.entries.get("BS"));
+  if (bsObj !== undefined && isPdfDict(bsObj)) {
+    const wObj = Document.resolve(doc, bsObj.entries.get("W"));
+    if (wObj !== undefined && isPdfNumber(wObj) && wObj.value >= 0) {
+      borderWidth = wObj.value;
+    }
+  }
+
+  const ops: Array<string> = ["q"];
+  if (bg !== undefined) {
+    ops.push(formatColorOp(bg, false));
+    ops.push(`0 0 ${formatNumber(width)} ${formatNumber(height)} re f`);
+  }
+  if (bc !== undefined && borderWidth > 0) {
+    const inset = borderWidth / 2;
+    ops.push(`${formatNumber(borderWidth)} w ${formatColorOp(bc, true)}`);
+    ops.push(
+      `${formatNumber(inset)} ${formatNumber(inset)} ${formatNumber(Math.max(0, width - borderWidth))} ${formatNumber(Math.max(0, height - borderWidth))} re S`,
+    );
+  }
+  ops.push("Q");
+  return ops;
 };
 
 const generateTextAppearance = (
@@ -1445,18 +1669,16 @@ const generateTextAppearance = (
   value: string,
   multiline: boolean,
   da?: string,
+  widgetDict?: PdfDict,
 ): readonly [PdfRef, Document.PdfDocument] => {
   const { doc: docWithFont, fontName, fontRef, fontSize: daSize } = resolveAppearanceFont(doc, da);
-  const fontSize = computeFontSize(daSize, height, multiline);
+  const metricsFont = resolveMetricsFontName(docWithFont, fontRef, fontName);
+  const fontSize = computeFontSize(daSize, height, multiline, width, value, metricsFont);
   const padding = 2;
+  const availableWidth = Math.max(1, width - padding * 2 - 2);
 
   const lines: Array<string> = [
-    "q",
-    "1 g",
-    `0 0 ${formatNumber(width)} ${formatNumber(height)} re f`,
-    "0.5 w 0.6 G",
-    `0.25 0.25 ${formatNumber(Math.max(0, width - 0.5))} ${formatNumber(Math.max(0, height - 0.5))} re S`,
-    "Q",
+    ...buildWidgetBoxOps(docWithFont, width, height, widgetDict),
     "/Tx BMC",
     "q",
     `1 1 ${formatNumber(Math.max(0, width - 2))} ${formatNumber(Math.max(0, height - 2))} re W n`,
@@ -1467,7 +1689,7 @@ const generateTextAppearance = (
 
   if (value.length > 0) {
     if (multiline) {
-      const textLines = value.split(/\r\n|\r|\n/);
+      const textLines = wrapAppearanceText(value, availableWidth, fontSize, metricsFont);
       const lineHeight = fontSize * 1.2;
       let currentY = height - padding - fontSize;
       for (let i = 0; i < textLines.length; i++) {
@@ -2812,6 +3034,7 @@ export const setText: {
             effectiveValue,
             record.field.multiline,
             widgetDa,
+            wDictObj,
           );
           current = docWithAp;
           nextWidgetEntries.set("AP", pdfDict([["N", apRef]]));
@@ -3330,6 +3553,7 @@ const regenerateWidgetAppearance = (
         field.value,
         field.multiline,
         widgetDa,
+        wDictObj,
       );
       current = docWithAp;
       nextWidgetEntries.set("AP", pdfDict([["N", apRef]]));
@@ -4161,6 +4385,7 @@ const ensureWidgetAppearanceStream = (
         field.value,
         field.multiline,
         widgetDa,
+        widgetDict,
       );
     }
     case "CheckBox": {
