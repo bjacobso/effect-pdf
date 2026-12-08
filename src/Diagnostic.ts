@@ -53,6 +53,12 @@ export class PdfSignatureError extends Data.TaggedError("PdfSignatureError")<{
   readonly cause?: unknown;
 }> {}
 
+export class PdfRenderError extends Data.TaggedError("PdfRenderError")<{
+  readonly message: string;
+  readonly pageIndex?: number | undefined;
+  readonly cause?: unknown;
+}> {}
+
 export type PdfError =
   | PdfParseError
   | PdfEncryptedError
@@ -61,4 +67,5 @@ export type PdfError =
   | PdfImageError
   | PdfFormError
   | PdfLimitError
-  | PdfSignatureError;
+  | PdfSignatureError
+  | PdfRenderError;
