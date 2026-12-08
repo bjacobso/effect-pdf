@@ -3,7 +3,7 @@
 Effect-native PDF parsing, creation, manipulation, AcroForm, and streaming engine for TypeScript.
 
 - **Pure, browser-safe core (`effect-pdf`):** Zero Node.js built-ins or native bindings in any browser entrypoint. Works in browsers, Workers, Deno, Bun, and Node.js 22+.
-- **Typed error channels (`effect-pdf/Diagnostic`):** Every failure mode (`PdfParseError`, `PdfEncryptedError`, `PdfSignatureError`, `PdfCompressionError`, `PdfFontError`, `PdfImageError`, `PdfFormError`, `PdfLimitError`) is a `Data.TaggedError`, composable with `Effect.catchTag`.
+- **Typed error channels (`effect-pdf/Diagnostic`):** Every failure mode (`PdfParseError`, `PdfEncryptedError`, `PdfSignatureError`, `PdfCompressionError`, `PdfFontError`, `PdfImageError`, `PdfFormError`, `PdfLimitError`, `PdfRenderError`) is a `Data.TaggedError`, composable with `Effect.catchTag`.
 - **Immutable & pipeable APIs:** `Function.dual` combinators across documents, pages, graphics, fonts, images, AcroForms, schemas, security, signatures, XFA, and streams.
 - **Bounded by default (`effect-pdf/Limits`):** Configurable `PdfLimitsService` enforces byte, object, nesting depth, page count, decompressed size, and inflation ratio limits.
 
@@ -277,6 +277,62 @@ const safeLoad = (bytes: Uint8Array) =>
   );
 ```
 
+## Browser Page Rendering (`effect-pdf/renderer`)
+
+Render PDF pages to `<canvas>`, compute page viewports, and extract text content in the browser by wrapping the optional peer dependency `pdfjs-dist` (`^4.0.0 || ^5.0.0 || ^6.0.0`):
+
+```bash
+pnpm add pdfjs-dist
+```
+
+Provide `makePdfJsLayer` once with your bundler's worker URL, then pass either raw `Uint8Array` bytes or an `effect-pdf` `PdfDocument` directly:
+
+```ts
+import { Effect } from "effect";
+import * as Renderer from "effect-pdf/renderer";
+import workerSrc from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+
+// Provide once in your browser runtime / Layer
+const PdfRendererLive = Renderer.makePdfJsLayer({
+  workerSrc,
+  // Optional if self-hosting CMaps or standard fonts:
+  // cMapUrl: "/pdfjs/cmaps/",
+  // cMapPacked: true,
+});
+
+// One-shot render of a single 0-based page to a <canvas>
+const renderPreview = (
+  source: Renderer.PdfRenderSource, // Uint8Array | Document.PdfDocument
+  pageIndex: number,
+  canvas: HTMLCanvasElement,
+  scale = 1.5,
+) =>
+  Renderer.renderPage(source, pageIndex, canvas, {
+    scale,
+    devicePixelRatio: window.devicePixelRatio,
+  }).pipe(Effect.provide(PdfRendererLive));
+```
+
+For multi-page viewers, use `Renderer.open` inside an `Effect.scoped` session so `PDFDocumentProxy.destroy()` runs automatically on close, and in-flight `renderTask.cancel()` fires automatically if a fiber is interrupted (e.g. rapid zoom or document switching):
+
+```ts
+const viewerSession = (source: Renderer.PdfRenderSource, canvas: HTMLCanvasElement) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const pdf = yield* Renderer.open(source);
+      const viewport = yield* pdf.getViewport(0, { scale: 1.5 });
+      yield* pdf.renderPage(0, canvas, {
+        scale: 1.5,
+        devicePixelRatio: window.devicePixelRatio,
+      });
+      const text = yield* pdf.getTextContent(0);
+      return { pageCount: pdf.pageCount, viewport, text };
+    }),
+  ).pipe(Effect.provide(PdfRendererLive));
+```
+
+In tests or Node.js, swap in a mock via `Renderer.PdfRenderer.layer(service)` or pass `pdfjs-dist/legacy/build/pdf.mjs` via `Renderer.makePdfJsLayer({ pdfjs })`.
+
 ## Node.js File & Stream Helpers (`effect-pdf/node`)
 
 All Node-specific APIs are isolated in `effect-pdf/node`:
@@ -326,6 +382,7 @@ const program = Effect.gen(function* () {
 | `effect-pdf/Parser` | Universal | Recursive-descent PDF 1.7 object, xref table, and xref stream parser |
 | `effect-pdf/Writer` | Universal | Indirect object, xref table, object stream (`ObjStm`), and incremental writer |
 | `effect-pdf/node` | Node.js | File/stream helpers, `NodeCryptoLive`, and `makeNodePemSigner` |
+| `effect-pdf/renderer` | Browser / Universal | Effect `PdfRenderer` service wrapping optional peer `pdfjs-dist` (`open`, `renderPage`, `makePdfJsLayer`) |
 
 ## Development
 
