@@ -477,7 +477,7 @@ describe("browser safety for Color and Draw", () => {
     const bundle = await rolldown({
       input: [path.resolve("src/Color.ts"), path.resolve("src/Draw.ts")],
       platform: "browser",
-      external: ["effect"],
+      external: [/^effect(\/.*)?$/],
       onwarn: (warning) => {
         warnings.push(warning.message);
       },

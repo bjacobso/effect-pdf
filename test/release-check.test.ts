@@ -72,7 +72,7 @@ describe("release checks", () => {
       const bundle = await rolldown({
         input: entryFile,
         platform: "browser",
-        external: ["effect", /^pdfjs-dist(\/.*)?$/],
+        external: [/^effect(\/.*)?$/, /^pdfjs-dist(\/.*)?$/],
         onwarn: (warning) => {
           warnings.push(warning.message);
         },
