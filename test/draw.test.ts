@@ -6,7 +6,8 @@ import { describe, expect, it } from "vitest";
 import * as Color from "../src/Color.js";
 import * as Document from "../src/Document.js";
 import * as Draw from "../src/Draw.js";
-import { isPdfArray, isPdfDict, isPdfNumber, isPdfStream } from "../src/Object.js";
+import * as Font from "../src/Font.js";
+import { isPdfArray, isPdfDict, isPdfNumber, isPdfStream, pdfRef } from "../src/Object.js";
 
 describe("Color", () => {
   it("constructs RGB, CMYK, and Gray colors with [0, 1] clamping", () => {
@@ -468,6 +469,239 @@ describe("Draw.applyToPage and pdf-lib verification", () => {
 
     const errOob = await Effect.runPromise(Effect.flip(Draw.applyToPage(doc, 5, Draw.empty())));
     expect(errOob._tag).toBe("PdfParseError");
+  });
+});
+
+describe("Draw.drawText", () => {
+  it("draws basic single-line text in both data-last and data-first forms wrapped in q/Q", async () => {
+    const doc0 = await Effect.runPromise(Document.create());
+    const [helvetica] = await Effect.runPromise(Font.embedStandardFont(doc0, "Helvetica"));
+
+    const pipeStream = Draw.empty().pipe(
+      Draw.drawText("Hello PDF", {
+        x: 72,
+        y: 720,
+        font: helvetica,
+        size: 14,
+      }),
+    );
+
+    const directStream = Draw.drawText(Draw.empty(), "Hello PDF", {
+      x: 72,
+      y: 720,
+      font: helvetica,
+      size: 14,
+    });
+
+    const expected = [
+      "q",
+      "BT",
+      `/${helvetica.resourceName} 14 Tf`,
+      "72 720 Td",
+      `<${helvetica.encodeTextHex("Hello PDF")}> Tj`,
+      "ET",
+      "Q",
+    ];
+
+    expect(Draw.toString(pipeStream).split("\n")).toEqual(expected);
+    expect(Draw.toString(directStream).split("\n")).toEqual(expected);
+    expect(Draw.getExtGStates(pipeStream)).toEqual([]);
+  });
+
+  it("applies color and opacity inside withState and registers ExtGState without leaking", async () => {
+    const doc0 = await Effect.runPromise(Document.create());
+    const [helvetica] = await Effect.runPromise(Font.embedStandardFont(doc0, "Helvetica"));
+
+    const stream = Draw.empty().pipe(
+      Draw.drawText("Styled", {
+        x: 50,
+        y: 600,
+        font: helvetica,
+        size: 18,
+        color: Color.rgb(0.2, 0.4, 0.6),
+        opacity: 0.75,
+      }),
+      Draw.rect(10, 20, 30, 40),
+    );
+
+    expect(Draw.getExtGStates(stream)).toEqual([{ name: "GS1", ca: 0.75 }]);
+    expect(Draw.toString(stream).split("\n")).toEqual([
+      "q",
+      "0.2 0.4 0.6 rg",
+      "/GS1 gs",
+      "BT",
+      `/${helvetica.resourceName} 18 Tf`,
+      "50 600 Td",
+      `<${helvetica.encodeTextHex("Styled")}> Tj`,
+      "ET",
+      "Q",
+      "10 20 30 40 re",
+    ]);
+  });
+
+  it("rotates text in degrees around (x, y) inside graphics state", async () => {
+    const doc0 = await Effect.runPromise(Document.create());
+    const [helvetica] = await Effect.runPromise(Font.embedStandardFont(doc0, "Helvetica"));
+
+    const stream = Draw.empty().pipe(
+      Draw.drawText("Rotated", {
+        x: 100,
+        y: 250,
+        font: helvetica,
+        size: 12,
+        rotate: 90,
+      }),
+    );
+
+    expect(Draw.toString(stream).split("\n")).toEqual([
+      "q",
+      "1 0 0 1 100 250 cm",
+      "0 1 -1 0 0 0 cm",
+      "BT",
+      `/${helvetica.resourceName} 12 Tf`,
+      `<${helvetica.encodeTextHex("Rotated")}> Tj`,
+      "ET",
+      "Q",
+    ]);
+  });
+
+  it("wraps multi-line text using maxWidth with default (size * 1.2) and custom lineHeight", async () => {
+    const doc0 = await Effect.runPromise(Document.create());
+    const [helvetica] = await Effect.runPromise(Font.embedStandardFont(doc0, "Helvetica"));
+
+    const text = "The quick brown fox jumps over the lazy dog";
+    const expectedLines = Font.wrapText(helvetica, text, 12, 80);
+    expect(expectedLines.length).toBeGreaterThan(2);
+
+    const defaultLhStream = Draw.empty().pipe(
+      Draw.drawText(text, {
+        x: 40,
+        y: 700,
+        font: helvetica,
+        size: 12,
+        maxWidth: 80,
+      }),
+    );
+
+    const defaultOps = Draw.toString(defaultLhStream).split("\n");
+    expect(defaultOps[0]).toBe("q");
+    expect(defaultOps[1]).toBe("BT");
+    expect(defaultOps[2]).toBe(`/${helvetica.resourceName} 12 Tf`);
+    expect(defaultOps[3]).toBe("40 700 Td");
+    expect(defaultOps[4]).toBe(`<${helvetica.encodeTextHex(expectedLines[0]!)}> Tj`);
+    expect(defaultOps[5]).toBe("0 -14.4 Td");
+    expect(defaultOps[6]).toBe(`<${helvetica.encodeTextHex(expectedLines[1]!)}> Tj`);
+    expect(defaultOps[defaultOps.length - 2]).toBe("ET");
+    expect(defaultOps[defaultOps.length - 1]).toBe("Q");
+
+    const customLhStream = Draw.empty().pipe(
+      Draw.drawText(text, {
+        x: 40,
+        y: 700,
+        font: helvetica,
+        size: 12,
+        maxWidth: 80,
+        lineHeight: 20,
+      }),
+    );
+
+    const customOps = Draw.toString(customLhStream).split("\n");
+    expect(customOps).toContain("0 -20 Td");
+    expect(customOps).not.toContain("0 -14.4 Td");
+  });
+
+  it("encodes embedded CID fonts via font.encodeTextHex", () => {
+    const embeddedFont: Font.PdfFont = {
+      name: "CustomSans",
+      baseFont: "ABCDEF+CustomSans",
+      ref: pdfRef(99, 0),
+      resourceName: "F99",
+      isStandard: false,
+      encodeText: (value) => {
+        const bytes = new Uint8Array(value.length * 2);
+        for (let i = 0; i < value.length; i++) {
+          const gid = i + 1;
+          bytes[i * 2] = (gid >> 8) & 0xff;
+          bytes[i * 2 + 1] = gid & 0xff;
+        }
+        return bytes;
+      },
+      encodeTextHex: (value) => {
+        let hex = "";
+        for (let i = 0; i < value.length; i++) {
+          hex += (i + 1).toString(16).toUpperCase().padStart(4, "0");
+        }
+        return hex;
+      },
+      widthOfTextAtSize: (value, size) => value.length * size * 0.6,
+      heightAtSize: (size) => size,
+      sizeAtHeight: (height) => height,
+    };
+
+    const stream = Draw.empty().pipe(
+      Draw.drawText("Hi", {
+        x: 20,
+        y: 30,
+        font: embeddedFont,
+        size: 16,
+      }),
+    );
+
+    expect(Draw.toString(stream).split("\n")).toEqual([
+      "q",
+      "BT",
+      "/F99 16 Tf",
+      "20 30 Td",
+      "<00010002> Tj",
+      "ET",
+      "Q",
+    ]);
+  });
+
+  it("round-trips Draw.drawText end-to-end through applyToPage, Document.save, Document.load, and pdf-lib", async () => {
+    const [bytes, helveticaName] = await Effect.runPromise(
+      Effect.gen(function* () {
+        const doc0 = yield* Document.create({ metadata: { title: "DrawText Round-Trip" } });
+        const [helvetica, doc1] = yield* Font.embedStandardFont(doc0, "Helvetica");
+        const stream = Draw.empty().pipe(
+          Draw.drawText("Hello from Draw.drawText!", {
+            x: 72,
+            y: 720,
+            font: helvetica,
+            size: 16,
+            color: Color.Colors.Navy,
+            opacity: 0.9,
+          }),
+          Draw.drawText("Wrapped paragraph text that spans multiple lines cleanly.", {
+            x: 72,
+            y: 680,
+            font: helvetica,
+            size: 12,
+            maxWidth: 150,
+            lineHeight: 16,
+            rotate: 15,
+          }),
+        );
+        const doc2 = yield* Draw.applyToPage(doc1, 0, stream);
+        const saved = yield* Document.save(doc2);
+        return [saved, helvetica.resourceName] as const;
+      }),
+    );
+
+    // Verify with effect-pdf Document.load
+    const reloaded = await Effect.runPromise(Document.load(bytes));
+    expect(reloaded.pages).toHaveLength(1);
+    expect(reloaded.metadata.title).toBe("DrawText Round-Trip");
+
+    // Verify with pdf-lib oracle that both /Font and /ExtGState resources are registered
+    const oracleDoc = await PDFDocument.load(bytes);
+    expect(oracleDoc.getPageCount()).toBe(1);
+    const resources = oracleDoc.getPage(0).node.Resources();
+    expect(resources).toBeDefined();
+    const fontDict = resources?.lookup(PDFName.of("Font"), PDFDict);
+    expect(fontDict?.get(PDFName.of(helveticaName))).toBeDefined();
+    const extGStateDict = resources?.lookup(PDFName.of("ExtGState"), PDFDict);
+    expect(extGStateDict?.get(PDFName.of("GS1"))).toBeDefined();
   });
 });
 

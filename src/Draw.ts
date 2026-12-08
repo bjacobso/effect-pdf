@@ -2,6 +2,7 @@ import { Effect, Function as Fn, Pipeable } from "effect";
 import { formatNumber, toFillOperator, toStrokeOperator, type PdfColor } from "./Color.js";
 import { PdfParseError } from "./Diagnostic.js";
 import * as Document from "./Document.js";
+import * as Font from "./Font.js";
 import {
   isPdfArray,
   isPdfDict,
@@ -30,10 +31,16 @@ export interface ExtGStateSpec {
   readonly CA?: number | undefined;
 }
 
+export interface FontResourceSpec {
+  readonly resourceName: string;
+  readonly ref: PdfRef;
+}
+
 export interface ContentStream extends Pipeable.Pipeable {
   readonly [TypeId]: TypeId;
   readonly operators: ReadonlyArray<string>;
   readonly extGStates: ReadonlyArray<ExtGStateSpec>;
+  readonly fonts: ReadonlyArray<FontResourceSpec>;
 }
 
 export const LineCap = {
@@ -121,6 +128,18 @@ export interface DrawImageOptions {
   readonly rotate?: number | undefined;
 }
 
+export interface DrawTextOptions {
+  readonly x: number;
+  readonly y: number;
+  readonly font: Font.PdfFont;
+  readonly size: number;
+  readonly color?: PdfColor | undefined;
+  readonly opacity?: number | undefined;
+  readonly rotate?: number | undefined;
+  readonly maxWidth?: number | undefined;
+  readonly lineHeight?: number | undefined;
+}
+
 const ContentStreamProto: Pipeable.Pipeable = {
   pipe() {
     return Pipeable.pipeArguments(this, arguments);
@@ -130,24 +149,26 @@ const ContentStreamProto: Pipeable.Pipeable = {
 const makeContentStream = (
   operators: ReadonlyArray<string>,
   extGStates: ReadonlyArray<ExtGStateSpec>,
+  fonts: ReadonlyArray<FontResourceSpec> = [],
 ): ContentStream =>
   Object.assign(Object.create(ContentStreamProto) as Pipeable.Pipeable, {
     [TypeId]: TypeId as TypeId,
     operators,
     extGStates,
+    fonts,
   });
 
 export const isContentStream = (value: unknown): value is ContentStream =>
   typeof value === "object" && value !== null && TypeId in value;
 
-const EMPTY_STREAM = makeContentStream([], []);
+const EMPTY_STREAM = makeContentStream([], [], []);
 
 export const empty = (): ContentStream => EMPTY_STREAM;
 
 export const create = (): ContentStream => EMPTY_STREAM;
 
 const pushOperator = (self: ContentStream, operator: string): ContentStream =>
-  makeContentStream([...self.operators, operator], self.extGStates);
+  makeContentStream([...self.operators, operator], self.extGStates, self.fonts);
 
 const clamp01 = (value: number): number => {
   if (!Number.isFinite(value) || value <= 0) {
@@ -232,7 +253,22 @@ const registerExtGState = (
     ...(spec.ca !== undefined ? { ca: spec.ca } : {}),
     ...(spec.CA !== undefined ? { CA: spec.CA } : {}),
   };
-  return makeContentStream([...self.operators, `/${name} gs`], [...self.extGStates, entry]);
+  return makeContentStream(
+    [...self.operators, `/${name} gs`],
+    [...self.extGStates, entry],
+    self.fonts,
+  );
+};
+
+const registerFont = (self: ContentStream, font: Font.PdfFont): ContentStream => {
+  const resourceName = stripLeadingSlash(font.resourceName);
+  if (self.fonts.some((entry) => entry.resourceName === resourceName)) {
+    return self;
+  }
+  return makeContentStream(self.operators, self.extGStates, [
+    ...self.fonts,
+    { resourceName, ref: font.ref },
+  ]);
 };
 
 // ---------------------------------------------------------------------------
@@ -989,6 +1025,47 @@ export const showText: {
   return pushOperator(self, `${operand} Tj`);
 });
 
+export const drawText: {
+  (text: string, options: DrawTextOptions): (self: ContentStream) => ContentStream;
+  (self: ContentStream, text: string, options: DrawTextOptions): ContentStream;
+} = Fn.dual(3, (self: ContentStream, text: string, options: DrawTextOptions): ContentStream => {
+  const lines =
+    options.maxWidth !== undefined
+      ? Font.wrapText(options.font, text, options.size, options.maxWidth)
+      : text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const lineHeight = options.lineHeight ?? options.size * 1.2;
+  const hasRotation = options.rotate !== undefined && options.rotate !== 0;
+
+  return withState(registerFont(self, options.font), (s) => {
+    let next = s;
+    if (options.color !== undefined) {
+      next = setFillColor(next, options.color);
+    }
+    if (options.opacity !== undefined) {
+      next = setFillOpacity(next, options.opacity);
+    }
+    if (hasRotation) {
+      next = translate(next, options.x, options.y);
+      next = rotateDegrees(next, options.rotate!);
+    }
+    next = beginText(next);
+    next = setFont(next, options.font.resourceName, options.size);
+    if (!hasRotation) {
+      next = moveText(next, options.x, options.y);
+    }
+    for (let i = 0; i < lines.length; i++) {
+      if (i > 0) {
+        next = moveText(next, 0, -lineHeight);
+      }
+      const line = lines[i]!;
+      if (line.length > 0) {
+        next = showText(next, `<${options.font.encodeTextHex(line)}>`);
+      }
+    }
+    return endText(next);
+  });
+});
+
 export const drawXObject: {
   (resourceName: string): (self: ContentStream) => ContentStream;
   (self: ContentStream, resourceName: string): ContentStream;
@@ -1118,9 +1195,9 @@ export const applyToPage: {
       let currentDoc = doc;
       const updatedPageEntries = new Map<string, PdfObject>(pageObj.entries);
 
-      // Register /ExtGState entries in /Resources and remap names if collisions exist.
+      // Register /ExtGState and /Font entries in /Resources and remap colliding ExtGState names.
       const remappedNames = new Map<string, string>();
-      if (stream.extGStates.length > 0) {
+      if (stream.extGStates.length > 0 || stream.fonts.length > 0) {
         const existingResourcesObj = Document.resolve(currentDoc, pageObj.entries.get("Resources"));
         const resourcesEntries = new Map<string, PdfObject>(
           existingResourcesObj !== undefined && isPdfDict(existingResourcesObj)
@@ -1128,44 +1205,64 @@ export const applyToPage: {
             : [],
         );
 
-        const existingExtGStateObj = Document.resolve(
-          currentDoc,
-          resourcesEntries.get("ExtGState"),
-        );
-        const extGStateEntries = new Map<string, PdfObject>(
-          existingExtGStateObj !== undefined && isPdfDict(existingExtGStateObj)
-            ? existingExtGStateObj.entries
-            : [],
-        );
+        if (stream.extGStates.length > 0) {
+          const existingExtGStateObj = Document.resolve(
+            currentDoc,
+            resourcesEntries.get("ExtGState"),
+          );
+          const extGStateEntries = new Map<string, PdfObject>(
+            existingExtGStateObj !== undefined && isPdfDict(existingExtGStateObj)
+              ? existingExtGStateObj.entries
+              : [],
+          );
 
-        let nextGsIndex = extGStateEntries.size + 1;
-        for (const gs of stream.extGStates) {
-          let targetName = gs.name;
-          if (extGStateEntries.has(targetName)) {
-            while (extGStateEntries.has(`GS${nextGsIndex}`)) {
+          let nextGsIndex = extGStateEntries.size + 1;
+          for (const gs of stream.extGStates) {
+            let targetName = gs.name;
+            if (extGStateEntries.has(targetName)) {
+              while (extGStateEntries.has(`GS${nextGsIndex}`)) {
+                nextGsIndex += 1;
+              }
+              targetName = `GS${nextGsIndex}`;
               nextGsIndex += 1;
+              remappedNames.set(gs.name, targetName);
             }
-            targetName = `GS${nextGsIndex}`;
-            nextGsIndex += 1;
-            remappedNames.set(gs.name, targetName);
+
+            const gsDictEntries: Array<readonly [string, PdfObject]> = [
+              ["Type", pdfName("ExtGState")],
+            ];
+            if (gs.ca !== undefined) {
+              gsDictEntries.push(["ca", pdfNumber(gs.ca)]);
+            }
+            if (gs.CA !== undefined) {
+              gsDictEntries.push(["CA", pdfNumber(gs.CA)]);
+            }
+
+            const [gsRef, nextDoc] = Document.allocateObject(currentDoc, pdfDict(gsDictEntries));
+            currentDoc = nextDoc;
+            extGStateEntries.set(targetName, gsRef);
           }
 
-          const gsDictEntries: Array<readonly [string, PdfObject]> = [
-            ["Type", pdfName("ExtGState")],
-          ];
-          if (gs.ca !== undefined) {
-            gsDictEntries.push(["ca", pdfNumber(gs.ca)]);
-          }
-          if (gs.CA !== undefined) {
-            gsDictEntries.push(["CA", pdfNumber(gs.CA)]);
-          }
-
-          const [gsRef, nextDoc] = Document.allocateObject(currentDoc, pdfDict(gsDictEntries));
-          currentDoc = nextDoc;
-          extGStateEntries.set(targetName, gsRef);
+          resourcesEntries.set("ExtGState", pdfDict(extGStateEntries));
         }
 
-        resourcesEntries.set("ExtGState", pdfDict(extGStateEntries));
+        if (stream.fonts.length > 0) {
+          const existingFontsObj = Document.resolve(currentDoc, resourcesEntries.get("Font"));
+          const fontEntries = new Map<string, PdfObject>(
+            existingFontsObj !== undefined && isPdfDict(existingFontsObj)
+              ? existingFontsObj.entries
+              : [],
+          );
+
+          for (const font of stream.fonts) {
+            if (!fontEntries.has(font.resourceName)) {
+              fontEntries.set(font.resourceName, font.ref);
+            }
+          }
+
+          resourcesEntries.set("Font", pdfDict(fontEntries));
+        }
+
         updatedPageEntries.set("Resources", pdfDict(resourcesEntries));
       }
 
